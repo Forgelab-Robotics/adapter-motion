@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
@@ -274,17 +275,19 @@ class CalibratedFrameSpec:
         if not isinstance(self.nominal_from_urdf, bool):
             raise TypeError("nominal_from_urdf must be a bool")
         matrix = _as_matrix4(self.delta_matrix, "delta_matrix")
+        matrix += 0.0
         matrix.setflags(write=False)
         residual: float | None = None
         if self.residual_rms_mm is not None:
             residual = _finite_float(self.residual_rms_mm, "residual_rms_mm")
             if residual < 0.0:
                 raise ValueError("residual_rms_mm must be non-negative")
+            residual = 0.0 if residual == 0.0 else residual
         metadata: Mapping[str, Any] | None = None
         if self.metadata is not None:
             if not isinstance(self.metadata, Mapping):
                 raise TypeError("metadata must be a mapping or None")
-            metadata = dict(self.metadata)
+            metadata = types.MappingProxyType(dict(self.metadata))
         object.__setattr__(self, "frame_id", frame_id)
         object.__setattr__(self, "parent_frame", parent_frame)
         object.__setattr__(self, "delta_matrix", matrix)

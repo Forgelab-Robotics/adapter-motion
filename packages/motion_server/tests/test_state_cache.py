@@ -255,3 +255,137 @@ def test_cache_stationary_window_survives_the_dual_bus_burst_cadence() -> None:
         cache.moving_joints(("j1", "j2"), now_ns=60_200_000, window_ns=40_000_000)
         == ()
     )
+
+
+def test_cache_and_compat_tree_buffer_reject_late_burst_with_moving_pre_horizon_anchor() -> None:
+    """A sub-ms dual-bus burst near end must still inspect the pre-horizon anchor."""
+    from pathlib import Path
+
+    from forge_kinematics import RobotModel
+    from forge_motion_server._compat_tree_buffer import KinematicTreeBuffer
+
+    # Moving sample at t=0 ms, followed by a two-sample burst at t=65.0 ms and t=65.2 ms.
+    # For window_ns=60 ms -> horizon=5.2 ms, len(overlapping)==2 ([65.0 ms, 65.2 ms]),
+    # yet overlapping[0] > horizon, so the pre-horizon anchor at t=0 ms MUST be checked.
+    cache = JointStateCache()
+    cache.update(_state(velocities=(0.08, 0.0)), 0)
+    cache.update(_state(velocities=(0.0, 0.0)), 65_000_000)
+    cache.update(_state(velocities=(0.0, 0.0)), 65_200_000)
+
+    assert (
+        cache.is_stationary(
+            ("j1", "j2"),
+            now_ns=70_000_000,
+            window_ns=60_000_000,
+            max_age_ns=200_000_000,
+        )
+        is False
+    )
+    assert (
+        cache.moving_joints(
+            ("j1", "j2"),
+            now_ns=70_000_000,
+            window_ns=60_000_000,
+            max_age_ns=200_000_000,
+        )
+        == ("j1",)
+    )
+
+    # Also verify a gap wider than max(max_age_ns, window_ns) between the anchor and
+    # the late burst is rejected even if all velocities are zero.
+    gapped = JointStateCache()
+    gapped.update(_state(velocities=(0.0, 0.0)), 0)
+    gapped.update(_state(velocities=(0.0, 0.0)), 300_000_000)
+    gapped.update(_state(velocities=(0.0, 0.0)), 300_200_000)
+    assert (
+        gapped.is_stationary(
+            ("j1", "j2"),
+            now_ns=305_000_000,
+            window_ns=60_000_000,
+            max_age_ns=100_000_000,
+        )
+        is False
+    )
+
+    # Identical verification on _compat_tree_buffer.KinematicTreeBuffer.
+    urdf_path = Path(__file__).parent / "fixtures" / "bounded_arm.urdf"
+    model = RobotModel.from_urdf(urdf_path)
+    joint_names = tuple(f"joint{i}" for i in range(1, 7))
+    tree = KinematicTreeBuffer(model)
+    tree.update(
+        JointState(
+            name=list(joint_names),
+            position=[0.0] * 6,
+            velocity=[0.08, 0.0, 0.0, 0.0, 0.0, 0.0],
+            effort=[],
+        ),
+        received_mono_ns=0,
+    )
+    tree.update(
+        JointState(
+            name=list(joint_names),
+            position=[0.0] * 6,
+            velocity=[0.0] * 6,
+            effort=[],
+        ),
+        received_mono_ns=65_000_000,
+    )
+    tree.update(
+        JointState(
+            name=list(joint_names),
+            position=[0.0] * 6,
+            velocity=[0.0] * 6,
+            effort=[],
+        ),
+        received_mono_ns=65_200_000,
+    )
+    assert (
+        tree.is_stationary(
+            joint_names,
+            now_mono_ns=70_000_000,
+            window_ns=60_000_000,
+            max_age_ns=200_000_000,
+        )
+        is False
+    )
+    assert (
+        tree.stationary_since_ns(
+            joint_names,
+            now_mono_ns=70_000_000,
+            window_ns=60_000_000,
+            max_abs_velocity=0.02,
+            max_age_ns=200_000_000,
+        )
+        is None
+    )
+
+    # When the pre-horizon anchor at t=0 ms was also still, stationary_since_ns <= end - window_ns.
+    still_tree = KinematicTreeBuffer(model)
+    for t_ns in (0, 65_000_000, 65_200_000):
+        still_tree.update(
+            JointState(
+                name=list(joint_names),
+                position=[0.0] * 6,
+                velocity=[0.0] * 6,
+                effort=[],
+            ),
+            received_mono_ns=t_ns,
+        )
+    assert (
+        still_tree.is_stationary(
+            joint_names,
+            now_mono_ns=70_000_000,
+            window_ns=60_000_000,
+            max_age_ns=200_000_000,
+        )
+        is True
+    )
+    since = still_tree.stationary_since_ns(
+        joint_names,
+        now_mono_ns=70_000_000,
+        window_ns=60_000_000,
+        max_abs_velocity=0.02,
+        max_age_ns=200_000_000,
+    )
+    assert since == 0
+    assert since <= 65_200_000 - 60_000_000

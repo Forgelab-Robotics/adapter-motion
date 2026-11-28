@@ -289,10 +289,11 @@ def _anchored_window(
     """Return the samples covering the window that ends at the newest sample.
 
     ``None`` means the buffer cannot certify a continuous span: the buffered history
-    is shorter than the requested window, or fewer than two samples cover it. When the
-    cadence straddles the horizon (samples at 0 ms and 65 ms for a 60 ms window) the
-    newest sample just before it is kept, otherwise the covered span would silently
-    shrink to a single frame.
+    is shorter than the requested window, fewer than two samples cover it, or adjacent
+    samples exceed the cadence ceiling. Whenever the earliest sample inside
+    ``[horizon, end]`` landed strictly after ``horizon`` (including dual-bus sub-ms
+    sample bursts near ``end``), the newest sample before ``horizon`` is prepended so
+    the full ``window_ns`` span is certified continuously.
     """
 
     latest = samples[-1]
@@ -303,20 +304,24 @@ def _anchored_window(
     overlapping = tuple(
         sample for sample in samples if horizon <= sample.received_ns <= end
     )
-    if len(overlapping) == 1:
-        anchor = next(
-            (sample for sample in reversed(samples) if sample.received_ns < horizon),
-            None,
-        )
-        if anchor is not None and end - anchor.received_ns <= max_age_ns:
-            overlapping = (anchor, *overlapping)
-    if len(overlapping) < 2:
-        return None
     # A hole wider than both the freshness tolerance and the certified window itself
     # would mean the span was never observed continuously. Gaps inside the window are
     # always narrower than the window, so this guard never rejects the denser cadence
     # that a tighter ``max_age_ns`` legitimately permits.
     cadence_limit = max(max_age_ns, window_ns)
+    if overlapping and overlapping[0].received_ns > horizon:
+        anchor = next(
+            (sample for sample in reversed(samples) if sample.received_ns < horizon),
+            None,
+        )
+        if (
+            anchor is None
+            or overlapping[0].received_ns - anchor.received_ns > cadence_limit
+        ):
+            return None
+        overlapping = (anchor, *overlapping)
+    if len(overlapping) < 2:
+        return None
     if any(
         later.received_ns - earlier.received_ns > cadence_limit
         for earlier, later in zip(overlapping, overlapping[1:], strict=False)

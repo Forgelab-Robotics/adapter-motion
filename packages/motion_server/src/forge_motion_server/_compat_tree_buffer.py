@@ -602,10 +602,17 @@ class KinematicTreeBuffer:
             for sample in self._samples
             if horizon <= sample.received_mono_ns <= end
         )
-        if len(overlapping) == 1:
-            # The cadence may straddle the horizon (samples at 0 ms and 65 ms for a
-            # 60 ms window): keep the newest sample just before it, otherwise the
-            # covered span silently shrinks to a single frame.
+        # A hole wider than both the freshness tolerance and the certified window
+        # itself would mean the span was never observed continuously. Gaps inside the
+        # window are always narrower than the window, so this guard never rejects the
+        # denser cadence that a tighter ``max_age_ns`` legitimately permits.
+        cadence_limit = max(max_age, window)
+        if overlapping and overlapping[0].received_mono_ns > horizon:
+            # Whenever the earliest sample inside ``[horizon, end]`` landed strictly
+            # after ``horizon`` (regardless of how many burst samples arrived near
+            # ``end``), prepend the newest sample just before ``horizon`` so the full
+            # ``window_ns`` span is certified and ``stationary_since_ns`` is bounded by
+            # ``end - window_ns``.
             anchor = next(
                 (
                     sample
@@ -614,15 +621,14 @@ class KinematicTreeBuffer:
                 ),
                 None,
             )
-            if anchor is not None and end - anchor.received_mono_ns <= max_age:
-                overlapping = (anchor, overlapping[0])
+            if (
+                anchor is None
+                or overlapping[0].received_mono_ns - anchor.received_mono_ns > cadence_limit
+            ):
+                return False
+            overlapping = (anchor, *overlapping)
         if len(overlapping) < 2:
             return False
-        # A hole wider than both the freshness tolerance and the certified window
-        # itself would mean the span was never observed continuously. Gaps inside the
-        # window are always narrower than the window, so this guard never rejects the
-        # denser cadence that a tighter ``max_age_ns`` legitimately permits.
-        cadence_limit = max(max_age, window)
         if any(
             later.received_mono_ns - earlier.received_mono_ns > cadence_limit
             for earlier, later in zip(overlapping, overlapping[1:], strict=False)
