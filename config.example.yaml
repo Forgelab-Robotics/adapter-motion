@@ -1,63 +1,55 @@
-# Example configuration for forge-motion-server.
+# 运动规划执行服务（forge-motion-server）配置示例
 #
-# Copy this file for your robot deployment and adjust URDF paths, frame names,
-# and joint velocity/acceleration limits:
+# 部署到实际机器人工作站前，请复制本文件并根据真机调整 URDF 路径、连杆坐标系名称
+# 以及各关节最大速度/最大加速度限制：
 #   forge-motion-server --config config.example.yaml
 #
-# Relative urdf_path values are resolved relative to the directory containing
-# this YAML file. Unknown keys are rejected at startup.
+# 相对路径形式的 `urdf_path` 会相对于当前 YAML 配置文件所在目录解析；未知配置键将在启动时直接报错拒绝。
 
 # ---------------------------------------------------------------------------
-# Top-level MotionServerConfig settings
+# 顶层 MotionServerConfig 全局参数
 # ---------------------------------------------------------------------------
 
-# Maximum age (ms) of the latest complete JointState sample accepted for
-# planning, continuous stationary-window checks, and final residual checks.
+# 运动规划准入、连续静止窗口判定以及运动结束残差核验所允许的最新完整 JointState 最大帧龄，
+# 单位毫秒（正整数，默认 200）。
 state_timeout_ms: 200
 
-# Total wall-clock budget (ms) for one MovePose IK solve or one Cartesian
-# straight-line / delta waypoint solve.
+# 单次 MovePose 逆运动学求解或单段笛卡尔直线 / 微位移路径点求解的总墙钟时间预算，
+# 单位毫秒（正整数，默认 1000）。
 planning_timeout_ms: 1000
 
-# Extra safety margin (ms) added beyond the planned trajectory duration before
-# an active child FollowJointTrajectory execution is considered timed out and
-# canceled downward.
+# 在规划轨迹名义总时长之外额外附加的执行超时安全余量，单位毫秒；超过“规划时长 + 该余量”仍未完成时，
+# 将判定下游 FollowJointTrajectory 执行超时并向下游发送取消请求（正整数，默认 2000）。
 execution_timeout_margin_ms: 2000
 
-# Settling window (ms) after child FollowJointTrajectory completion during
-# which MotionServer waits for a fresh final JointState within joint/pose
-# completion tolerances before reporting residual violation.
+# 下游 FollowJointTrajectory 报告完成后的物理收敛等待窗口，单位毫秒；在此窗口内等待新鲜 JointState
+# 进入关节角或末端位姿终态容差，超时仍未达标则上报残差违例（正整数，默认 200）。
 final_state_timeout_ms: 200
 
-# Retry period (ms) for resending trajectory_cancel while waiting for the child
-# trajectory controller to acknowledge cancellation (must be strictly less than
-# child_cancel_timeout_ms).
+# 等待下游轨迹控制器确认取消期间，重复发送 `trajectory_cancel` 的重试间隔，单位毫秒
+#（正整数，必须严格小于 `child_cancel_timeout_ms`，默认 100）。
 child_cancel_retry_ms: 100
 
-# Maximum wait (ms) for child trajectory cancellation acknowledgement before
-# aborting the parent motion goal with TRAJECTORY_EXECUTION_FAILED.
+# 等待下游轨迹控制器返回取消终态确认的最大超时时间，单位毫秒；超时后父级运动目标将以
+# TRAJECTORY_EXECUTION_FAILED 中止（正整数，默认 1000）。
 child_cancel_timeout_ms: 1000
 
-# Maximum number of terminal parent goal results retained in the LRU replay
-# cache for idempotent duplicate handling.
+# 用于幂等处理重复请求而保留在内存 LRU 缓存中的终态父级运动结果最大条数（正整数，默认 128）。
 result_cache_size: 128
 
-# Opt-in per-group Dora child trajectory ports.
-# - false (default): emit flat `trajectory_goal` and `trajectory_cancel` ports
-#   for 100% backward compatibility with existing single-controller dataflows.
-# - true: emit `trajectory_goal/<group_name>` and
-#   `trajectory_cancel/<group_name>` so independent group controllers (for
-#   example dual-arm setups) can run concurrently.
+# 是否按运动组拆分下游 Dora 轨迹输出端口（可选布尔值，默认 false）：
+# - false（默认）：输出扁平端口 `trajectory_goal` 与 `trajectory_cancel`，100% 向后兼容既有单控制器数据流；
+# - true：按组名输出 `trajectory_goal/<group_name>` 与 `trajectory_cancel/<group_name>`，支持双臂等多组独立轨迹控制器并发执行。
 use_group_trajectory_ports: false
 
 # ---------------------------------------------------------------------------
-# Configured kinematic motion groups (one independent execution slot per group)
+# 运动学控制组配置（每个互不相交的运动组拥有独立的并发执行槽位）
 # ---------------------------------------------------------------------------
 
 groups:
   right_arm:
-    # Complete, ordered list of actuated joint names belonging to this group.
-    # Incoming MoveJoints goals must match this exact list and order.
+    # 归属该运动组的受控关节完整有序名称列表（必填非空唯一字符串列表）。
+    # 调用方下发 MoveJoints 目标时的关节名集合与顺序必须与此列表严格一致。
     joint_names:
       - joint1
       - joint2
@@ -66,20 +58,17 @@ groups:
       - joint5
       - joint6
 
-    # Path to the robot URDF file (absolute, ~-expanded, or relative to this
-    # YAML file's directory). Authoritative joint position limits and FK/IK
-    # chains are loaded from this model via forge-kinematics.
+    # 机器人 URDF 模型文件路径（支持绝对路径、`~` 展开或相对于本 YAML 所在目录的相对路径）。
+    # 各关节权威位置软硬件限位及正/逆运动学链均通过 `forge-kinematics` 从该 URDF 加载。
     urdf_path: packages/motion_server/tests/fixtures/six_dof_arm.urdf
 
-    # Root reference link of the kinematic chain in the URDF.
+    # URDF 运动学链的根参考连杆/坐标系名称（必填非空字符串）。
     base_frame: arm_base
 
-    # End-effector (TCP) link of the kinematic chain in the URDF. No implicit
-    # tool-length offset is added beyond `base_frame -> tip_frame`.
+    # URDF 运动学链的末端执行器（TCP）连杆名称（必填非空字符串；不会在 `base_frame -> tip_frame` 之外隐式叠加额外刀长偏移）。
     tip_frame: tcp
 
-    # Per-joint maximum velocity limits (rad/s for revolute/continuous joints,
-    # m/s for prismatic joints). Scaled by goal `velocity_scale`.
+    # 各关节最大角速度/线速度上限（旋转/连续关节单位 rad/s，移动关节单位 m/s），运行时按目标 `velocity_scale` 比例缩放。
     max_velocity:
       joint1: 1.5
       joint2: 1.5
@@ -88,8 +77,7 @@ groups:
       joint5: 1.5
       joint6: 1.5
 
-    # Per-joint maximum acceleration limits (rad/s^2 or m/s^2). Scaled by goal
-    # `acceleration_scale`.
+    # 各关节最大角加速度/线加速度上限（单位 rad/s^2 或 m/s^2），运行时按目标 `acceleration_scale` 比例缩放。
     max_acceleration:
       joint1: 3.0
       joint2: 3.0
@@ -98,79 +86,61 @@ groups:
       joint5: 3.0
       joint6: 3.0
 
-    # Sampling period (ms) between consecutive JointTrajectoryPoint samples
-    # emitted to the child trajectory controller.
+    # 发送给下游轨迹控制器的相邻 `JointTrajectoryPoint` 采样点时间间隔，单位毫秒（正整数，默认 50）。
     trajectory_sample_period_ms: 50
 
-    # Upper bound on the number of sampled points in one generated trajectory
-    # (must be at least 2).
+    # 单条生成轨迹允许包含的离散采样点数上限（整数 >= 2，默认 10000）。
     max_trajectory_points: 10000
 
-    # Maximum absolute joint velocity (rad/s or m/s) permitted in the latest
-    # snapshot when admitting a new motion goal.
+    # 准入新运动目标时，最新实测状态允许的单关节最大初始绝对速度，单位 rad/s 或 m/s（正数 > 0，默认 0.1）。
     start_velocity_tolerance: 0.1
 
-    # Physical completion tolerance (rad or m) per joint verified during the
-    # settling window after MoveJoints execution finishes.
+    # MoveJoints 执行结束后在收敛窗口内核验的单关节物理到位容差，单位 rad 或 m（正数 > 0，默认 0.03）。
     final_joint_tolerance: 0.03
 
-    # Default physical Cartesian position completion tolerance (m) when a pose
-    # or Cartesian goal does not override `position_tolerance_m`.
+    # 当位姿或笛卡尔目标未显式覆盖 `position_tolerance_m` 时使用的默认末端物理位置到位容差，单位米（正数 > 0，默认 0.01）。
     final_position_tolerance_m: 0.01
 
-    # Default physical Cartesian orientation completion tolerance (rad) when a
-    # pose or Cartesian goal does not override `orientation_tolerance_rad`.
+    # 当位姿或笛卡尔目标未显式覆盖 `orientation_tolerance_rad` 时使用的默认末端物理姿态到位容差，单位弧度（正数 > 0，默认 0.05）。
     final_orientation_tolerance_rad: 0.05
 
-    # Optional cap (rad or m) on per-joint displacement between the measured
-    # start seed and an accepted MovePose IK solution. Set `null` to allow any
-    # legal URDF branch, or a positive number (e.g. 8.0) to bound branch jumps.
+    # 可选单关节位移上限（单位 rad 或 m），用于约束接受的 MovePose 逆解相对于实测起始角的跳变幅度。
+    # 设为 `null`（默认）表示允许任意合法 URDF 逆解分支；设为正数（如 8.0）可限制跨构型翻转。
     ik_max_solution_joint_displacement: null
 
-    # Ratio (0 < scale <= 1) deriving numerical IK position tolerance from the
-    # requested physical completion tolerance before capping with
-    # `ik_position_tolerance_max_m`.
+    # 由目标物理位置容差推导数值 IK 求解位置容差的比例系数（0 < scale <= 1，默认 0.5），结果再受 `ik_position_tolerance_max_m` 封顶。
     ik_position_tolerance_scale: 0.5
 
-    # Upper bound (m) on numerical IK position tolerance so solver accuracy
-    # stays tighter than physical settling tolerance.
+    # 数值 IK 求解位置容差的硬上限，单位米（正数 > 0，默认 0.002），保证数值解精度严于物理收敛容差。
     ik_position_tolerance_max_m: 0.002
 
-    # Relative orientation cost weight inside numerical IK optimization; final
-    # candidate acceptance still checks the exact angular tolerance.
+    # 数值 IK 优化目标内部姿态误差的相对权重（正数 > 0，默认 0.01）；最终候选解验收仍严格核对精确姿态角容差。
     ik_orientation_weight: 0.01
 
-    # Primary Damped Least Squares (DLS) damping factor; fallback damped DLS
-    # uses `max(0.1, 2 * ik_damping)`.
+    # 主阻尼最小二乘（DLS）逆解器的阻尼系数（正数 > 0，默认 0.1）；高阻尼回退求解器自动取 `max(0.1, 2 * ik_damping)`。
     ik_damping: 0.1
 
-    # Maximum numerical IK attempts per MovePose request (covers primary DLS,
-    # bounded least squares, damped DLS, midpoint seed, local Gaussian seeds,
-    # and full-range uniform seeds starting at attempt index 4).
+    # 单次 MovePose 请求的最大数值 IK 尝试次数（正整数 >= 1，默认 12；涵盖主 DLS、有界最小二乘、高阻尼 DLS、
+    # 关节中点初值、局部高斯微扰初值以及从第 4 号初值开始的全量程均匀随机初值）。
     ik_max_attempts: 12
 
-    # Per-attempt solver time budget (ms) within `planning_timeout_ms`.
+    # 在总 `planning_timeout_ms` 预算内分配给单次 IK 尝试的子超时预算，单位毫秒（正整数 >= 1，默认 80）。
     ik_attempt_timeout_ms: 80
 
-    # Standard deviation (rad) of local Gaussian seed perturbations around the
-    # measured joint state before full-range seed sampling begins.
+    # 进入全量程随机采样前，围绕当前实测关节角施加局部高斯微扰的标准差，单位弧度（正数 > 0，默认 0.35）。
     ik_seed_perturbation_rad: 0.35
 
-    # Continuous stationary history window (ms) required before admitting an
-    # atomic `move_cartesian_delta` micro-motion.
+    # 准入原子相对笛卡尔微位移 `move_cartesian_delta` 前必须满足的连续静止历史窗口时长，单位毫秒（正整数 >= 1，默认 60）。
     delta_stationary_window_ms: 60
 
-    # Maximum absolute joint velocity (rad/s or m/s) allowed across every
-    # buffered sample inside `delta_stationary_window_ms` for
-    # `move_cartesian_delta` admission.
+    # 在 `delta_stationary_window_ms` 静止窗口内所有历史样本允许的单关节最大绝对速度，单位 rad/s 或 m/s（正数 > 0，默认 0.02）。
     delta_stationary_max_velocity: 0.02
 
   # -------------------------------------------------------------------------
-  # Multi-group example (e.g. dual-arm cell):
-  # Uncomment a second disjoint group and set `use_group_trajectory_ports: true`
-  # at the top level to route `trajectory_goal/right_arm` and
-  # `trajectory_goal/left_arm` to separate JointTrajectoryController nodes
-  # while executing both arms concurrently.
+  # 多运动组配置示例（如双臂协同工位）：
+  # 取消下方第二个互不相交运动组的注释，并将顶层 `use_group_trajectory_ports` 设为 `true`，
+  # 即可将 `trajectory_goal/right_arm` 与 `trajectory_goal/left_arm` 分别路由至独立的
+  # JointTrajectoryController 节点，实现双臂真正并行规划与执行。
   # -------------------------------------------------------------------------
   # left_arm:
   #   joint_names: [left_joint1, left_joint2, left_joint3, left_joint4, left_joint5, left_joint6]
