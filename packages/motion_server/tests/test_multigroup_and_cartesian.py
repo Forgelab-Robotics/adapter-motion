@@ -485,6 +485,28 @@ def test_group_ports_can_be_disabled_for_flat_backward_compatible_routing() -> N
         ),
         clock.next(),
     )
+    # While the shared flat `trajectory_goal` port is occupied by `right_arm`, a
+    # concurrent goal on `left_arm` must be rejected upfront with BUSY instead of
+    # colliding on the single downstream trajectory controller.
+    adapter.handle_event(
+        node,
+        _goal_event("move_pose_goal", "left-busy", _pose_goal("left_arm", "left_tcp")),
+        clock.next(),
+    )
+    assert node.sent[-1][0] == "move_pose_result"
+    assert node.sent[-1][2] == {"goal_id": "left-busy", "goal_status": "aborted"}
+    assert MovePoseResult.from_arrow(node.sent[-1][1]).error_code == "BUSY"
+
+    right_child = node.metadata_for("trajectory_goal")["goal_id"]
+    adapter.handle_event(node, _state_event(_dual_state()), clock.next())
+    adapter.handle_event(
+        node,
+        _result_event("trajectory_result", right_child, "succeeded", _child_result()),
+        clock.next(),
+    )
+    assert server.active_goal_ids == {}
+
+    # Once `right_arm` finishes, `left_arm` runs cleanly over the flat port.
     adapter.handle_event(
         node,
         _goal_event("move_pose_goal", "left", _pose_goal("left_arm", "left_tcp")),

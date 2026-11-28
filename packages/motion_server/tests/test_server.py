@@ -368,3 +368,17 @@ def test_compat_cartesian_honors_motion_group_config_ik_attempt_timeout(
     assert outcome.ok is True
     assert observed_timeouts
     assert observed_timeouts[0] == pytest.approx(0.025)
+
+
+def test_move_pose_reports_joint_limit_violation_when_start_seed_exceeds_limits(
+    server, pose_goal
+) -> None:
+    # FakeKinematics.clamp_seed rejects |q_i| > 2.0; plan_pose must report
+    # JOINT_LIMIT_VIOLATION (matching plan_cartesian and MoveJoints) rather than IK_FAILED.
+    server.update_joint_state(_state((2.5, 0.0, 0.0)), 0)
+    rejected = server.accept_move_pose("pose-seed-oob", pose_goal, 0)
+    assert rejected is not None
+    assert rejected.child_goal is None
+    assert rejected.parent_goal_status == "aborted"
+    assert rejected.move_pose_result is not None
+    assert rejected.move_pose_result.error_code == "JOINT_LIMIT_VIOLATION"

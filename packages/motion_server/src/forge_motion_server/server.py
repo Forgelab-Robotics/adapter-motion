@@ -1067,6 +1067,12 @@ class MotionServer:
         """Return why ``group`` cannot start now, or ``None`` when it is free."""
         if group.name in self._active_goals:
             return f"motion group {group.name!r} already has an active goal"
+        if not self.config.use_group_trajectory_ports and self._active_goals:
+            active_names = sorted(self._active_goals)
+            return (
+                f"shared trajectory_goal port is busy with active group(s) {active_names}; "
+                "set use_group_trajectory_ports: true for concurrent multi-group execution"
+            )
         joints = set(group.joint_names)
         for active in self._active_goals.values():
             shared = sorted(joints & set(active.group.joint_names))

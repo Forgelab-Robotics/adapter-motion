@@ -110,10 +110,16 @@ class KinematicPlanner:
             else goal.orientation_tolerance_rad
         )
         try:
+            seed = self.kinematics.clamp_seed(
+                group.name, state.positions, START_LIMIT_TOLERANCE_RAD
+            )
+        except (TypeError, ValueError) as error:
+            raise PlanningFailure("JOINT_LIMIT_VIOLATION", str(error)) from error
+        try:
             outcome = self.kinematics.inverse(
                 group.name,
                 goal.target_pose,
-                state.positions,
+                seed,
                 self.config.planning_timeout_ns,
                 position_tolerance,
                 orientation_tolerance,
