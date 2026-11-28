@@ -188,3 +188,31 @@ groups:
     config = load_config(path)
 
     assert config.groups["arm"].urdf_path == (tmp_path / "assets/robot.urdf").resolve()
+
+
+def test_repo_root_config_example_yaml_loads_cleanly() -> None:
+    from forge_motion_server.kinematics import ForgeKinematicsAdapter
+
+    repo_root = Path(__file__).resolve().parents[3]
+    example_path = repo_root / "config.example.yaml"
+    assert example_path.is_file()
+
+    config = load_config(example_path)
+
+    assert config.state_timeout_ns == 200_000_000
+    assert config.planning_timeout_ns == 1_000_000_000
+    assert config.execution_timeout_margin_ns == 2_000_000_000
+    assert config.final_state_timeout_ns == 200_000_000
+    assert config.child_cancel_retry_ns == 100_000_000
+    assert config.child_cancel_timeout_ns == 1_000_000_000
+    assert config.result_cache_size == 128
+    assert config.use_group_trajectory_ports is False
+    assert "right_arm" in config.groups
+    group = config.groups["right_arm"]
+    assert group.urdf_path.is_file()
+    assert group.ik_max_attempts == 12
+    assert group.delta_stationary_window_ns == 60_000_000
+    assert group.delta_stationary_max_velocity == 0.02
+    # Verify the referenced URDF and frames also construct a live kinematic adapter.
+    adapter = ForgeKinematicsAdapter(config)
+    assert adapter.forward("right_arm", (0.0,) * 6) is not None

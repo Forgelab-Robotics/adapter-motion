@@ -24,7 +24,7 @@ from forge_kinematics.dls import DlsConfig, PinocchioDlsSolver
 from forge_kinematics.request import IKRequest
 from forge_kinematics.types import IKOptions, PoseTarget
 
-from ._compat_so3 import RobustIKConfig, _so3_exp, rotation_log
+from ._compat_so3 import _so3_exp, rotation_log
 
 _IK_FAILED = "IK_FAILED"
 _JOINT_JUMP_DETECTED = "JOINT_JUMP_DETECTED"
@@ -67,18 +67,12 @@ def _target_matrix(value: object) -> np.ndarray:
     return matrix
 
 
-def _solver_config(solver: object) -> RobustIKConfig:
-    config = getattr(solver, "config", None)
-    if isinstance(config, RobustIKConfig):
-        return config
-    return RobustIKConfig()
-
-
-def _local_solvers(group: Any, solver: object, config: RobustIKConfig) -> tuple[Any, ...]:
+def _local_solvers(group: Any, solver: object, config: object) -> tuple[Any, ...]:
+    damping = _positive_float(getattr(config, "ik_damping", 0.1), "ik_damping")
     primary = getattr(solver, "primary", None)
     bounded = getattr(solver, "bounded", None)
     if not isinstance(primary, PinocchioDlsSolver):
-        primary = PinocchioDlsSolver(group, DlsConfig(damping=config.ik_damping))
+        primary = PinocchioDlsSolver(group, DlsConfig(damping=damping))
     if isinstance(bounded, PinocchioBoundedLeastSquaresSolver):
         return (primary, bounded)
     if _scipy_least_squares is not None:
@@ -86,7 +80,7 @@ def _local_solvers(group: Any, solver: object, config: RobustIKConfig) -> tuple[
             primary,
             PinocchioBoundedLeastSquaresSolver(group, BoundedLeastSquaresConfig(max_nfev=80)),
         )
-    damped = PinocchioDlsSolver(group, DlsConfig(damping=max(0.1, 2.0 * config.ik_damping)))
+    damped = PinocchioDlsSolver(group, DlsConfig(damping=max(0.1, 2.0 * damping)))
     return (primary, damped)
 
 
@@ -150,9 +144,12 @@ def plan_cartesian_line(
     translation = target[:3, 3] - start_pose[:3, 3]
     distance = float(np.linalg.norm(translation))
     steps = max(1, math.ceil(max(distance / linear_step, rotation_angle / angular_step)))
-    config = _solver_config(solver)
+    config = getattr(solver, "config", None)
     local_solvers = _local_solvers(group, solver, config)
-    attempt_timeout_s = config.ik_attempt_timeout_ms / 1000.0
+    attempt_timeout_s = (
+        _positive_float(getattr(config, "ik_attempt_timeout_ms", 80), "ik_attempt_timeout_ms")
+        / 1000.0
+    )
     waypoints: list[tuple[float, ...]] = [tuple(float(value) for value in start)]
     previous = start
     observed_max_step = 0.0

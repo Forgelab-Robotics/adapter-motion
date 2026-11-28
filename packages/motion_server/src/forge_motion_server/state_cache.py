@@ -91,6 +91,9 @@ class JointStateCache:
             raise ValueError("now_ns must be non-negative")
         if self._received_ns is not None and now_ns < self._received_ns:
             raise ValueError("now_ns must be monotonic")
+        names = tuple(state.name)
+        if len(set(names)) != len(names):
+            raise ValueError("JointState names must be unique")
         if not state.position:
             raise ValueError("JointState.position must be complete")
         positions = dict(zip(state.name, state.position, strict=True))

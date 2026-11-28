@@ -29,6 +29,28 @@ from forge_kinematics.dls import DlsConfig, PinocchioDlsSolver
 FULL_RANGE_SEED_INDEX = 4
 
 
+def _midpoint_seed(
+    original: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+) -> np.ndarray:
+    seed = np.empty_like(original, dtype=float)
+    for j in range(len(original)):
+        lo = float(lower[j])
+        hi = float(upper[j])
+        lo_finite = bool(np.isfinite(lo))
+        hi_finite = bool(np.isfinite(hi))
+        if lo_finite and hi_finite:
+            seed[j] = 0.5 * (lo + hi)
+        elif lo_finite:
+            seed[j] = max(float(original[j]), lo)
+        elif hi_finite:
+            seed[j] = min(float(original[j]), hi)
+        else:
+            seed[j] = float(original[j])
+    return seed
+
+
 @dataclass
 class RobustIKResult:
     positions: np.ndarray | None
@@ -71,6 +93,8 @@ class RobustIK:
         if np.any(original < group.lower_limits) or np.any(original > group.upper_limits):
             raise ValueError("measured seed is outside configured joint limits")
         target = np.asarray(target, dtype=float)
+        if target.shape != (4, 4) or not np.all(np.isfinite(target)):
+            raise ValueError("target must be a finite (4, 4) matrix")
         base = original.copy()
         candidates = [
             ("dls", self.primary, base),
@@ -82,11 +106,17 @@ class RobustIK:
         rng = np.random.default_rng(2401)
         for index in range(cfg.ik_max_attempts):
             if index == 0:
-                seed = (group.lower_limits + group.upper_limits) / 2
+                seed = _midpoint_seed(original, group.lower_limits, group.upper_limits)
             elif index >= FULL_RANGE_SEED_INDEX:
-                # Uniform over the *whole* legal span of every joint: the only seed family
-                # that can cross a wrist flip instead of exhausting the local basin.
-                seed = rng.uniform(group.lower_limits, group.upper_limits)
+                # Uniform over the *whole* legal span of every bounded joint, falling back
+                # to [original - pi, original + pi] for continuous/unbounded axes.
+                low = np.where(
+                    np.isfinite(group.lower_limits), group.lower_limits, original - np.pi
+                )
+                high = np.where(
+                    np.isfinite(group.upper_limits), group.upper_limits, original + np.pi
+                )
+                seed = rng.uniform(low, high)
             else:
                 seed = original + rng.normal(0, cfg.ik_seed_perturbation_rad, len(original))
             seed = np.clip(seed, group.lower_limits, group.upper_limits)

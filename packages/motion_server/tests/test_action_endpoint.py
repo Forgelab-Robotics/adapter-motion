@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 from forge_motion_server.action_endpoint import (
@@ -8,7 +9,8 @@ from forge_motion_server.action_endpoint import (
     MotionActionEndpoint,
     goal_id_for_key,
 )
-from forge_msgs import MoveJointsFeedback, MoveJointsResult
+from forge_motion_server.policy_nodes import MotionActionPolicyRunner
+from forge_msgs import MoveJointsFeedback, MoveJointsResult, ToolMessage
 from forge_tool import (
     ToolContext,
     ToolEndpointError,
@@ -16,6 +18,7 @@ from forge_tool import (
     ToolExecutionKey,
     ToolRequest,
 )
+from forge_tool.dora import tool_message_to_envelope
 
 
 class Events:
@@ -42,10 +45,10 @@ def _context(
     )
 
 
-def _request(position: float = 0.1) -> ToolRequest:
+def _request(position: float = 0.1, *, group_name: str = "arm") -> ToolRequest:
     return ToolRequest(
         {
-            "group_name": "arm",
+            "group_name": group_name,
             "joint_names": ["j1"],
             "positions": [position],
             "velocity_scale": 0.5,
@@ -153,6 +156,7 @@ def test_shutdown_stops_admission_and_cancels_without_claiming_terminal() -> Non
     outcome = endpoint.begin_shutdown()
 
     assert outcome.active_goal_id == accepted.details["goal_id"]
+    assert outcome.active_goal_ids == (accepted.details["goal_id"],)
     assert outcome.cancel_requested is True
     assert outcome.terminal_confirmed is False
     assert len(cancelled) == 1
@@ -266,3 +270,92 @@ def test_action_maps_joint_jump_and_non_retryable_failures() -> None:
     assert result.error.code == "JOINT_JUMP_DETECTED"
     assert result.error.retryable is False
     assert result.outputs["motion_result"]["message"].startswith("JOINT_JUMP_DETECTED:")
+
+
+def test_multigroup_concurrent_shutdown_populates_active_goal_ids_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    class _PolicyNode:
+        def send_output(self, output_id: str, value: object, **kwargs: object) -> None:
+            if output_id == "tool_out":
+                envelope = tool_message_to_envelope(ToolMessage.from_arrow(value))
+                calls.append(("tool", envelope.message_type))
+            else:
+                metadata = kwargs.get("metadata")
+                goal_id = metadata["goal_id"] if isinstance(metadata, dict) else ""
+                calls.append((output_id, str(goal_id)))
+
+    endpoint = MotionActionEndpoint(
+        lambda *args: None,
+        lambda kind, goal_id: calls.append(("cancel", kind, goal_id)),
+    )
+    right_key = ToolExecutionKey("right-inv", "attempt")
+    left_key = ToolExecutionKey("left-inv", "attempt")
+    right_accepted = asyncio.run(
+        endpoint.start(_request(0.1, group_name="right_arm"), _context(right_key), Events())
+    )
+    left_accepted = asyncio.run(
+        endpoint.start(_request(0.2, group_name="left_arm"), _context(left_key), Events())
+    )
+    right_goal_id = right_accepted.details["goal_id"]
+    left_goal_id = left_accepted.details["goal_id"]
+
+    runner = MotionActionPolicyRunner(
+        _PolicyNode(),
+        endpoint=endpoint,
+        endpoint_instance_id="dual-arm-instance",
+    )
+    with caplog.at_level(logging.WARNING, logger="forge_motion_server.policy_nodes"):
+        assert runner.process_event({"type": "STOP"}) == 0
+
+    assert ("cancel", "move_joints", right_goal_id) in calls
+    assert ("cancel", "move_joints", left_goal_id) in calls
+    assert calls[-1] == ("tool", "endpoint.unregister")
+    assert any(
+        "Action endpoint shutdown is ambiguous" in record.getMessage()
+        and right_goal_id in record.getMessage()
+        and left_goal_id in record.getMessage()
+        and "cancel_requested=True" in record.getMessage()
+        for record in caplog.records
+    )
+
+    repeat_outcome = endpoint.begin_shutdown()
+    assert repeat_outcome.active_goal_id is None
+    assert repeat_outcome.active_goal_ids == (right_goal_id, left_goal_id)
+    assert repeat_outcome.cancel_requested is True
+    assert repeat_outcome.terminal_confirmed is False
+
+
+def test_multigroup_shutdown_partial_cancel_failure_reports_cancel_requested_false() -> None:
+    cancelled: list[tuple[str, str]] = []
+    right_key = ToolExecutionKey("right-fail", "attempt")
+    left_key = ToolExecutionKey("left-ok", "attempt")
+    failing_goal_id = goal_id_for_key(right_key)
+
+    def send_cancel(kind: str, goal_id: str) -> None:
+        if goal_id == failing_goal_id:
+            raise RuntimeError("simulated cancel transport failure")
+        cancelled.append((kind, goal_id))
+
+    endpoint = MotionActionEndpoint(lambda *args: None, send_cancel)
+    right_accepted = asyncio.run(
+        endpoint.start(_request(0.1, group_name="right_arm"), _context(right_key), Events())
+    )
+    left_accepted = asyncio.run(
+        endpoint.start(_request(0.2, group_name="left_arm"), _context(left_key), Events())
+    )
+
+    outcome = endpoint.begin_shutdown()
+
+    assert outcome.active_goal_id is None
+    assert outcome.active_goal_ids == (
+        right_accepted.details["goal_id"],
+        left_accepted.details["goal_id"],
+    )
+    assert outcome.cancel_requested is False
+    assert outcome.terminal_confirmed is False
+    assert cancelled == [("move_joints", left_accepted.details["goal_id"])]
+    assert asyncio.run(endpoint.status(right_key)).phase == "running"
+    assert asyncio.run(endpoint.status(left_key)).phase == "stopping"

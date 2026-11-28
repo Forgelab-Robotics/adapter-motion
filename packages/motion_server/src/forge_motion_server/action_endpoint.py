@@ -354,6 +354,7 @@ class ActionShutdownOutcome:
     active_goal_id: str | None
     cancel_requested: bool
     terminal_confirmed: bool
+    active_goal_ids: tuple[str, ...] = ()
 
 
 class MotionActionEndpoint:
@@ -494,28 +495,31 @@ class MotionActionEndpoint:
                 active_goal_id=None,
                 cancel_requested=False,
                 terminal_confirmed=True,
+                active_goal_ids=(),
             )
-        goal_ids = [execution.goal_id for execution in active]
-        cancel_requested = False
-        terminal_confirmed = True
+        goal_ids = tuple(
+            execution.goal_id for execution in active if execution.result is None
+        )
+        unconfirmed_count = 0
+        all_cancels_sent = True
         for execution in active:
             if execution.result is not None:
                 continue
-            terminal_confirmed = False
+            unconfirmed_count += 1
             if execution.phase == "stopping":
-                cancel_requested = True
                 continue
             try:
                 self._send_cancel(execution.kind, execution.goal_id)
             except Exception:
                 logger.exception("failed to request cancellation during Action endpoint shutdown")
+                all_cancels_sent = False
                 continue
             execution.phase = "stopping"
-            cancel_requested = True
         return ActionShutdownOutcome(
             active_goal_id=goal_ids[0] if len(goal_ids) == 1 else None,
-            cancel_requested=cancel_requested,
-            terminal_confirmed=terminal_confirmed,
+            cancel_requested=bool(unconfirmed_count > 0 and all_cancels_sent),
+            terminal_confirmed=unconfirmed_count == 0,
+            active_goal_ids=goal_ids,
         )
 
     async def cancel(

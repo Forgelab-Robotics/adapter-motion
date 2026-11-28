@@ -10,18 +10,18 @@ The validated Python baseline is `forge-msgs==2.1.0`, `Pillow==13.0.0`, `forge-c
 
 This notice describes the deployment break from the previous stack; it does not declare hardware, real-model or sustained-run acceptance complete. See [this round's verification report](migration/msgs-2.1.0-report.json) for actual tests and outstanding gates.
 
-Dora-native motion planning and execution orchestration for Forge robots.
+Dora-native multi-group motion planning and execution orchestration for Forge robots.
 
 ```text
 Manipulation / application goals
-        -> MoveJoints / MovePose
-        -> MotionServer
-        -> FollowJointTrajectory
+        -> MoveJoints / MovePose / MoveCartesianLine / MoveCartesianDelta
+        -> MotionServer (one independent execution slot per configured group)
+        -> FollowJointTrajectory (trajectory_goal or trajectory_goal/<group_name>)
         -> actuator-facing controllers
 ```
 
-The repository is a UV workspace of independently installable motion packages. Version 0.1 starts
-with `forge-motion-server`; shared trajectory processing, collision checking, planning scenes, and
+The repository is a UV workspace of independently installable motion packages. It ships
+`forge-motion-server`; shared trajectory processing, collision checking, planning scenes, and
 streaming servo packages should only be extracted when real additional consumers require them.
 
 ## Node, Endpoint and Tool API
@@ -33,37 +33,60 @@ streaming servo packages should only be extracted when real additional consumers
 | Tool integration | Dora `ToolMessage` provider; caller-facing access through Gateway |
 | Direct HTTP Tool API | 0; the Nodes do not listen on HTTP; Gateway owns the invocation URL |
 | Endpoints | 1: `motion.server`; its provider is `motion_action_policy`, not `motion_server` |
-| Operations | 2: `move_joints` and `move_pose` (both Action, cancellable, status supported; each descriptor has maximum concurrency 1) |
-| Gateway Tools | Deployment-defined in `tools.specs`; `robot-control-sim` binds 2 Tools to these operations |
+| Operations | 4: `move_joints`, `move_pose`, `move_cartesian_line`, and `move_cartesian_delta` (all Action, cancellable, status supported; each operation descriptor declares `max_concurrency = 8` with 1 independent slot per `group_name`) |
+| Gateway Tools | Deployment-defined in `tools.specs`; for example `robot-control-sim` binds `sim.set_joint_positions` and `sim.move_eef`, and deployments may also bind `move_cartesian_line` and `move_cartesian_delta` |
 
-| Tool ID (robot-control-sim configuration) | Endpoint / operation | Provider Node |
+| Example Tool ID | Endpoint / operation | Provider Node |
 | --- | --- | --- |
 | `sim.set_joint_positions` | `motion.server / move_joints` | `motion_action_policy` |
 | `sim.move_eef` | `motion.server / move_pose` | `motion_action_policy` |
+| `motion.move_cartesian_line` | `motion.server / move_cartesian_line` | `motion_action_policy` |
+| `motion.move_cartesian_delta` | `motion.server / move_cartesian_delta` | `motion_action_policy` |
 
 ```text
 Gateway -> motion_action_policy -> motion_server -> joint_trajectory_controller -> Adapter / simulator
 ```
 
-`motion_action_policy` handles the Tool lifecycle and Wire argument translation;
-`motion_server` handles fresh state, FK/IK, trajectories and controller orchestration.
-Version 0.1.1 uses bounded local IK fallback and separates numerical position
-accuracy from physical completion tolerance. A hardware-free JSON-lines
-preflight helper is available as `python -m forge_motion_server.route_preflight`;
-it adds no production Node, Endpoint or Tool operation.
-They are separate Nodes: the word `server` in the Endpoint ID does not route the provider to the compute Node.
-For arguments, units and validation, see the [Action endpoint](packages/motion_server/src/forge_motion_server/action_endpoint.py)
-and [motion_server package guide](packages/motion_server/README.md). Joint values use rad/m according to joint type; pose positions use metres.
+`motion_action_policy` handles the Tool lifecycle, per-group admission precheck, and Wire argument
+translation; `motion_server` handles fresh state, FK/IK, straight Cartesian lines, atomic relative
+Cartesian deltas, trajectories, and per-group controller orchestration:
 
-Compatibility: current dependency declarations are `dora-rs>=1.0.1,<2`, `forge-kinematics>=2.0.0,<3`, `forge-msgs>=2.0.0,<3`, and `scipy>=1.14,<2`. See [pyproject.toml](packages/motion_server/pyproject.toml) and [uv.lock](uv.lock). The Tool protocol implementation comes from the official `forge-tool[dora]` distribution. These declarations do not guarantee cross-version interoperability; also check the build revision and Skill lock when using artifacts.
+- **Multi-group concurrency & opt-in trajectory ports**: disjoint kinematic groups (for example
+  `right_arm` and `left_arm`) execute and cancel concurrently, while overlapping-joint or same-group
+  contention is rejected with `BUSY`. Child controller ports default to flat `trajectory_goal` /
+  `trajectory_cancel` (`use_group_trajectory_ports: false`) for 100% backward compatibility; set
+  `use_group_trajectory_ports: true` to emit `trajectory_goal/<group_name>` and
+  `trajectory_cancel/<group_name>`.
+- **Cartesian primitives**: `move_cartesian_line` interpolates straight-line TCP paths with
+  previous-waypoint-only IK seeding and rejects singular branch flips as `JOINT_JUMP_DETECTED`;
+  `move_cartesian_delta` composes base- or tool-frame relative micro-motions atomically after
+  verifying a continuous stationary history window (`delta_stationary_window_ms = 60`,
+  `delta_stationary_max_velocity = 0.02`).
+- **Tool SPI error mapping**: `Move*Result.error_code == "BUSY"` on the Dora wire maps to
+  `ToolError.code == "RESOURCE_BUSY"` (`retryable=True`) at the Tool SPI layer while preserving
+  `"BUSY"` in `outputs.motion_result.error_code`.
+
+A hardware-free JSON-lines preflight helper is available as
+`python -m forge_motion_server.route_preflight`; it adds no production Node, Endpoint or Tool
+operation. `motion_action_policy` and `motion_server` are separate Nodes: the word `server` in the
+Endpoint ID does not route the provider to the compute Node.
+
+For complete configuration, arguments, units, and wire contracts, see
+[config.example.yaml](config.example.yaml), the
+[Action endpoint](packages/motion_server/src/forge_motion_server/action_endpoint.py),
+[TOOL_ENDPOINTS.md](packages/motion_server/TOOL_ENDPOINTS.md), and the
+[motion_server package guide](packages/motion_server/README.md). Joint values use rad/m according to
+joint type; pose positions use metres.
+
+Compatibility: current dependency declarations are `dora-rs>=1.0.1,<2`, `forge-kinematics>=2.0.0,<3`, `forge-msgs>=2.1.0,<3`, and `scipy>=1.14,<2`. See [pyproject.toml](packages/motion_server/pyproject.toml) and [uv.lock](uv.lock). The Tool protocol implementation comes from the official `forge-tool[dora]` distribution. These declarations do not guarantee cross-version interoperability; also check the build revision and Skill lock when using artifacts.
 
 Changes to Node entrypoints, Endpoints or Tool APIs must update this section and the associated configuration/contracts. Follow the [Node README contract](https://github.com/PhyAgentOS/forge/blob/master/CONTRIBUTING.md#node-readme-contract).
 
 ## Packages
 
-- `packages/motion_server`: fresh-state validation, Forge FK/IK, joint-space time
-  parameterization, parent/child Dora Action orchestration, cancel propagation, and final residual
-  checking.
+- `packages/motion_server`: fresh-state and continuous stationary-window validation, Forge FK/IK,
+  straight Cartesian line and atomic delta planning, quintic time parameterization, per-group
+  parent/child Dora Action orchestration, cancel propagation, and final residual checking.
 
 ## Scope
 
@@ -76,10 +99,11 @@ does not provide whole-robot collision checking.
 
 The default planning budget is 1000 ms. Numerical IK position tolerance is
 `min(completion_position_tolerance * 0.5, 0.002)` metres, with orientation cost
-weight 0.01 and DLS damping 0.1. Up to eight numerical attempts, each limited to
-80 ms, share the planning budget. These settings are defaults when omitted;
-explicit configuration overrides them. See the [configuration and fallback
-guide](packages/motion_server/README.md#ik-defaults-and-fallback).
+weight 0.01 and DLS damping 0.1. Up to 12 numerical attempts (covering bounded/unbounded midpoint,
+local Gaussian perturbations, and full-range uniform seeds), each limited to 80 ms, share the
+planning budget. These settings are defaults when omitted; explicit configuration overrides them.
+See [config.example.yaml](config.example.yaml) and the
+[configuration and fallback guide](packages/motion_server/README.md#ik-stationary-window-and-routing-defaults).
 
 See `examples/piper_fake_plant/` for the full Piper fake-plant integration smoke.
 
@@ -90,6 +114,12 @@ Use Python 3.12 and `uv`:
 ```bash
 uv sync --frozen --all-groups
 PYTHONPATH=src uv run pytest -q
+```
+
+Start the server against the annotated example config:
+
+```bash
+uv run forge-motion-server --config config.example.yaml
 ```
 
 Tool protocol code is supplied by the official `forge-tool[dora]` distribution. Optional
@@ -104,7 +134,7 @@ Review the complete bundled artifact before publishing standalone executables.
 
 ## Forge 2.x migration
 
-This branch prepares node version `2.0.0` for Dora 1.x, frozen to Dora `1.0.1` for migration validation. It uses the official Forge 2.x distributions; Common is at least `2.1.0`. Regenerated locks and all executable entrypoints are part of the change.
+This branch prepares node version `2.1.0` for Dora 1.x, frozen to Dora `1.0.1` for migration validation. It uses the official Forge 2.x distributions; Common is at least `2.1.0`. Regenerated locks and all executable entrypoints are part of the change.
 
 Every change report must list repository, changes and test evidence, including per-node `dora run` records and a chained test containing `adapter-forge-gateway`. Unavailable hardware/model checks remain pending. Source PRs do not publish stable releases or synchronize GitLab; synchronization follows full acceptance.
 

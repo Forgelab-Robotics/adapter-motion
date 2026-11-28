@@ -1,0 +1,193 @@
+# Example configuration for forge-motion-server.
+#
+# Copy this file for your robot deployment and adjust URDF paths, frame names,
+# and joint velocity/acceleration limits:
+#   forge-motion-server --config config.example.yaml
+#
+# Relative urdf_path values are resolved relative to the directory containing
+# this YAML file. Unknown keys are rejected at startup.
+
+# ---------------------------------------------------------------------------
+# Top-level MotionServerConfig settings
+# ---------------------------------------------------------------------------
+
+# Maximum age (ms) of the latest complete JointState sample accepted for
+# planning, continuous stationary-window checks, and final residual checks.
+state_timeout_ms: 200
+
+# Total wall-clock budget (ms) for one MovePose IK solve or one Cartesian
+# straight-line / delta waypoint solve.
+planning_timeout_ms: 1000
+
+# Extra safety margin (ms) added beyond the planned trajectory duration before
+# an active child FollowJointTrajectory execution is considered timed out and
+# canceled downward.
+execution_timeout_margin_ms: 2000
+
+# Settling window (ms) after child FollowJointTrajectory completion during
+# which MotionServer waits for a fresh final JointState within joint/pose
+# completion tolerances before reporting residual violation.
+final_state_timeout_ms: 200
+
+# Retry period (ms) for resending trajectory_cancel while waiting for the child
+# trajectory controller to acknowledge cancellation (must be strictly less than
+# child_cancel_timeout_ms).
+child_cancel_retry_ms: 100
+
+# Maximum wait (ms) for child trajectory cancellation acknowledgement before
+# aborting the parent motion goal with TRAJECTORY_EXECUTION_FAILED.
+child_cancel_timeout_ms: 1000
+
+# Maximum number of terminal parent goal results retained in the LRU replay
+# cache for idempotent duplicate handling.
+result_cache_size: 128
+
+# Opt-in per-group Dora child trajectory ports.
+# - false (default): emit flat `trajectory_goal` and `trajectory_cancel` ports
+#   for 100% backward compatibility with existing single-controller dataflows.
+# - true: emit `trajectory_goal/<group_name>` and
+#   `trajectory_cancel/<group_name>` so independent group controllers (for
+#   example dual-arm setups) can run concurrently.
+use_group_trajectory_ports: false
+
+# ---------------------------------------------------------------------------
+# Configured kinematic motion groups (one independent execution slot per group)
+# ---------------------------------------------------------------------------
+
+groups:
+  right_arm:
+    # Complete, ordered list of actuated joint names belonging to this group.
+    # Incoming MoveJoints goals must match this exact list and order.
+    joint_names:
+      - joint1
+      - joint2
+      - joint3
+      - joint4
+      - joint5
+      - joint6
+
+    # Path to the robot URDF file (absolute, ~-expanded, or relative to this
+    # YAML file's directory). Authoritative joint position limits and FK/IK
+    # chains are loaded from this model via forge-kinematics.
+    urdf_path: packages/motion_server/tests/fixtures/six_dof_arm.urdf
+
+    # Root reference link of the kinematic chain in the URDF.
+    base_frame: arm_base
+
+    # End-effector (TCP) link of the kinematic chain in the URDF. No implicit
+    # tool-length offset is added beyond `base_frame -> tip_frame`.
+    tip_frame: tcp
+
+    # Per-joint maximum velocity limits (rad/s for revolute/continuous joints,
+    # m/s for prismatic joints). Scaled by goal `velocity_scale`.
+    max_velocity:
+      joint1: 1.5
+      joint2: 1.5
+      joint3: 1.5
+      joint4: 1.5
+      joint5: 1.5
+      joint6: 1.5
+
+    # Per-joint maximum acceleration limits (rad/s^2 or m/s^2). Scaled by goal
+    # `acceleration_scale`.
+    max_acceleration:
+      joint1: 3.0
+      joint2: 3.0
+      joint3: 3.0
+      joint4: 3.0
+      joint5: 3.0
+      joint6: 3.0
+
+    # Sampling period (ms) between consecutive JointTrajectoryPoint samples
+    # emitted to the child trajectory controller.
+    trajectory_sample_period_ms: 50
+
+    # Upper bound on the number of sampled points in one generated trajectory
+    # (must be at least 2).
+    max_trajectory_points: 10000
+
+    # Maximum absolute joint velocity (rad/s or m/s) permitted in the latest
+    # snapshot when admitting a new motion goal.
+    start_velocity_tolerance: 0.1
+
+    # Physical completion tolerance (rad or m) per joint verified during the
+    # settling window after MoveJoints execution finishes.
+    final_joint_tolerance: 0.03
+
+    # Default physical Cartesian position completion tolerance (m) when a pose
+    # or Cartesian goal does not override `position_tolerance_m`.
+    final_position_tolerance_m: 0.01
+
+    # Default physical Cartesian orientation completion tolerance (rad) when a
+    # pose or Cartesian goal does not override `orientation_tolerance_rad`.
+    final_orientation_tolerance_rad: 0.05
+
+    # Optional cap (rad or m) on per-joint displacement between the measured
+    # start seed and an accepted MovePose IK solution. Set `null` to allow any
+    # legal URDF branch, or a positive number (e.g. 8.0) to bound branch jumps.
+    ik_max_solution_joint_displacement: null
+
+    # Ratio (0 < scale <= 1) deriving numerical IK position tolerance from the
+    # requested physical completion tolerance before capping with
+    # `ik_position_tolerance_max_m`.
+    ik_position_tolerance_scale: 0.5
+
+    # Upper bound (m) on numerical IK position tolerance so solver accuracy
+    # stays tighter than physical settling tolerance.
+    ik_position_tolerance_max_m: 0.002
+
+    # Relative orientation cost weight inside numerical IK optimization; final
+    # candidate acceptance still checks the exact angular tolerance.
+    ik_orientation_weight: 0.01
+
+    # Primary Damped Least Squares (DLS) damping factor; fallback damped DLS
+    # uses `max(0.1, 2 * ik_damping)`.
+    ik_damping: 0.1
+
+    # Maximum numerical IK attempts per MovePose request (covers primary DLS,
+    # bounded least squares, damped DLS, midpoint seed, local Gaussian seeds,
+    # and full-range uniform seeds starting at attempt index 4).
+    ik_max_attempts: 12
+
+    # Per-attempt solver time budget (ms) within `planning_timeout_ms`.
+    ik_attempt_timeout_ms: 80
+
+    # Standard deviation (rad) of local Gaussian seed perturbations around the
+    # measured joint state before full-range seed sampling begins.
+    ik_seed_perturbation_rad: 0.35
+
+    # Continuous stationary history window (ms) required before admitting an
+    # atomic `move_cartesian_delta` micro-motion.
+    delta_stationary_window_ms: 60
+
+    # Maximum absolute joint velocity (rad/s or m/s) allowed across every
+    # buffered sample inside `delta_stationary_window_ms` for
+    # `move_cartesian_delta` admission.
+    delta_stationary_max_velocity: 0.02
+
+  # -------------------------------------------------------------------------
+  # Multi-group example (e.g. dual-arm cell):
+  # Uncomment a second disjoint group and set `use_group_trajectory_ports: true`
+  # at the top level to route `trajectory_goal/right_arm` and
+  # `trajectory_goal/left_arm` to separate JointTrajectoryController nodes
+  # while executing both arms concurrently.
+  # -------------------------------------------------------------------------
+  # left_arm:
+  #   joint_names: [left_joint1, left_joint2, left_joint3, left_joint4, left_joint5, left_joint6]
+  #   urdf_path: assets/dual_arm.urdf
+  #   base_frame: left_arm_base
+  #   tip_frame: left_tcp
+  #   max_velocity:
+  #     left_joint1: 1.5
+  #     left_joint2: 1.5
+  #     left_joint3: 1.5
+  #     left_joint4: 1.5
+  #     left_joint5: 1.5
+  #     left_joint6: 1.5
+  #   max_acceleration:
+  #     left_joint1: 3.0
+  #     left_joint2: 3.0
+  #     left_joint3: 3.0
+  #     left_joint4: 3.0
+  #     left_joint5: 3.0
+  #     left_joint6: 3.0

@@ -163,15 +163,28 @@ class MotionActionPolicyRunner(_PolicyRunner):
 
     def _prepare_stop(self) -> None:
         outcome = self.endpoint.begin_shutdown()
-        if outcome.active_goal_id is not None and not outcome.terminal_confirmed:
-            logger.warning(
-                (
-                    "Action endpoint shutdown is ambiguous for goal_id=%s: "
-                    "cancel_requested=%s; cancellation admission is not terminal confirmation"
-                ),
-                outcome.active_goal_id,
-                outcome.cancel_requested,
-            )
+        active_ids = outcome.active_goal_ids or (
+            (outcome.active_goal_id,) if outcome.active_goal_id is not None else ()
+        )
+        if active_ids and not outcome.terminal_confirmed:
+            if len(active_ids) == 1:
+                logger.warning(
+                    (
+                        "Action endpoint shutdown is ambiguous for goal_id=%s: "
+                        "cancel_requested=%s; cancellation admission is not terminal confirmation"
+                    ),
+                    active_ids[0],
+                    outcome.cancel_requested,
+                )
+            else:
+                logger.warning(
+                    (
+                        "Action endpoint shutdown is ambiguous for goal_ids=%s: "
+                        "cancel_requested=%s; cancellation admission is not terminal confirmation"
+                    ),
+                    ",".join(active_ids),
+                    outcome.cancel_requested,
+                )
 
     def process_event(self, event: dict[str, Any]) -> int | None:
         terminal = self._base_event(event)

@@ -358,14 +358,6 @@ def _bool(value: Any, name: str) -> bool:
     return value
 
 
-def _optional_bool(value: Any, name: str) -> bool | None:
-    if value is None:
-        return None
-    if not isinstance(value, bool):
-        raise ValueError(f"{name} must be a boolean")
-    return value
-
-
 def _optional_positive_float(value: Any, name: str) -> float | None:
     if value is None:
         return None

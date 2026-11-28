@@ -120,6 +120,9 @@ class MotionServer:
 
     def update_joint_state(self, state: JointState, now_ns: int) -> None:
         self._validate_now(now_ns)
+        names = tuple(state.name)
+        if len(set(names)) != len(names):
+            raise ValueError("JointState names must be unique")
         self.state_cache.update(state, now_ns)
         update_kinematics = getattr(self.kinematics, "update_joint_state", None)
         if callable(update_kinematics):
