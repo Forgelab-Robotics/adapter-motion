@@ -54,10 +54,10 @@ def _request(position: float = 0.1) -> ToolRequest:
     )
 
 
-def _result(code: str = "SUCCESS") -> MoveJointsResult:
+def _result(code: str = "SUCCESS", message: str | None = None) -> MoveJointsResult:
     return MoveJointsResult(
         error_code=code,
-        message="done" if code == "SUCCESS" else "rejected",
+        message=("done" if code == "SUCCESS" else "rejected") if message is None else message,
         elapsed_ns=10,
         joint_names=["j1"],
         final_positions=[0.1],
@@ -68,11 +68,14 @@ def _result(code: str = "SUCCESS") -> MoveJointsResult:
 def test_action_descriptor_exposes_complete_action_operations() -> None:
     assert ACTION_DESCRIPTOR.endpoint_id == "motion.server"
     operations = [
-        (item.name, item.semantics, item.cancellable) for item in ACTION_DESCRIPTOR.operations
+        (item.name, item.semantics, item.cancellable, item.status_supported, item.max_concurrency)
+        for item in ACTION_DESCRIPTOR.operations
     ]
     assert operations == [
-        ("move_joints", "action", True),
-        ("move_pose", "action", True),
+        ("move_joints", "action", True, True, 8),
+        ("move_pose", "action", True, True, 8),
+        ("move_cartesian_line", "action", True, True, 8),
+        ("move_cartesian_delta", "action", True, True, 8),
     ]
 
 
@@ -109,7 +112,7 @@ def test_action_rejects_other_execution_as_busy_and_key_conflict() -> None:
                 Events(),
             )
         )
-    assert busy.value.error.code == "BUSY"
+    assert busy.value.error.code == "RESOURCE_BUSY"
     assert busy.value.error.retryable is True
 
     with pytest.raises(ToolEndpointError) as conflict:
@@ -238,6 +241,28 @@ def test_action_failed_result_keeps_motion_error_code() -> None:
     status = asyncio.run(endpoint.status(key))
     result = asyncio.run(endpoint.result(key)).result
     assert status.phase == "failed"
-    assert status.error is not None and status.error.code == "BUSY"
+    assert status.error is not None and status.error.code == "RESOURCE_BUSY"
+    assert status.error.retryable is True
     assert result is not None and result.error is not None
-    assert result.error.code == "BUSY"
+    assert result.error.code == "RESOURCE_BUSY"
+    assert result.error.retryable is True
+
+
+def test_action_maps_joint_jump_and_non_retryable_failures() -> None:
+    endpoint = MotionActionEndpoint(lambda *args: None, lambda *args: None)
+    key = ToolExecutionKey("one", "attempt")
+    accepted = asyncio.run(endpoint.start(_request(), _context(key), Events()))
+
+    asyncio.run(
+        endpoint.handle_result(
+            accepted.details["goal_id"],
+            _result("PLANNING_FAILED", "JOINT_JUMP_DETECTED: singular path"),
+            "aborted",
+        )
+    )
+
+    result = asyncio.run(endpoint.result(key)).result
+    assert result is not None and result.error is not None
+    assert result.error.code == "JOINT_JUMP_DETECTED"
+    assert result.error.retryable is False
+    assert result.outputs["motion_result"]["message"].startswith("JOINT_JUMP_DETECTED:")

@@ -4,7 +4,6 @@ from pathlib import Path
 
 from forge_motion_server.config import MotionServerConfig
 from forge_motion_server.route_preflight import RoutePlanner
-from test_robust_ik import adapter as adapter
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

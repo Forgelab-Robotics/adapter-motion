@@ -20,6 +20,14 @@ from forge_kinematics.bounded_least_squares import (
 )
 from forge_kinematics.dls import DlsConfig, PinocchioDlsSolver
 
+# the first three alternate seeds stay inside the measured solution branch
+# (a ``0.35 rad`` Gaussian around the real state), which is what a normal tabletop target
+# needs. From this attempt on the seeds are drawn uniformly over the whole configured joint
+# range so a target that lives on the *other* side of a ``joint4`` / ``joint6`` wrist flip --
+# typically ``move_pose(observe_pose)`` straight after ``park`` -- is still reachable: local
+# perturbation alone keeps re-entering the same basin and ends in ``NO_SOLUTION``.
+FULL_RANGE_SEED_INDEX = 4
+
 
 @dataclass
 class RobustIKResult:
@@ -75,6 +83,10 @@ class RobustIK:
         for index in range(cfg.ik_max_attempts):
             if index == 0:
                 seed = (group.lower_limits + group.upper_limits) / 2
+            elif index >= FULL_RANGE_SEED_INDEX:
+                # Uniform over the *whole* legal span of every joint: the only seed family
+                # that can cross a wrist flip instead of exhausting the local basin.
+                seed = rng.uniform(group.lower_limits, group.upper_limits)
             else:
                 seed = original + rng.normal(0, cfg.ik_seed_perturbation_rad, len(original))
             seed = np.clip(seed, group.lower_limits, group.upper_limits)

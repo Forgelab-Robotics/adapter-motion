@@ -71,7 +71,12 @@ def test_public_action_binding_handles_lifecycle_and_events() -> None:
     handler = ToolEndpointHandler(
         ACTION_DESCRIPTOR,
         endpoint_instance_id="instance-1",
-        operations={"move_joints": endpoint, "move_pose": endpoint},
+        operations={
+            "move_joints": endpoint,
+            "move_pose": endpoint,
+            "move_cartesian_line": endpoint,
+            "move_cartesian_delta": endpoint,
+        },
     )
     binding = DoraToolEndpointBinding(
         handler,

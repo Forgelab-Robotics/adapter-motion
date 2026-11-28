@@ -1,8 +1,11 @@
 # Forge Motion Server
 
-A Dora-native `MoveJoints` and `MovePose` action server. It validates fresh robot state, plans a
-smooth joint trajectory, delegates execution through `FollowJointTrajectory`, propagates cancel and
-feedback, and verifies final joint or Cartesian residuals.
+[English](./README.md) | [简体中文](./README_zh.md)
+
+A Dora-native multi-group motion action server. It validates fresh robot state, plans smooth joint
+trajectories (or straight Cartesian line and atomic relative-delta paths), delegates execution
+through one `FollowJointTrajectory` action per joint group, propagates cancel and feedback per
+group, and verifies final joint or Cartesian residuals.
 
 The server never emits `JointCommand`; actuator-facing execution remains the responsibility of a
 joint trajectory controller.
@@ -10,10 +13,10 @@ joint trajectory controller.
 ## Architecture
 
 ```text
-MoveJoints / MovePose
-        -> MotionServer
-        -> FollowJointTrajectory
-        -> JointTrajectoryController
+MoveJoints / MovePose / MoveCartesianLine / MoveCartesianDelta
+        -> MotionServer (one independent execution slot per configured group)
+        -> FollowJointTrajectory  (trajectory_goal/<group_name>)
+        -> JointTrajectoryController (one instance per group)
         -> JointCommand
         -> robot driver
 ```
@@ -30,23 +33,95 @@ Inputs:
 - `joint_state`: `forge_msgs.JointState`
 - `move_joints_goal`, `move_joints_cancel`
 - `move_pose_goal`, `move_pose_cancel`
-- `trajectory_feedback`, `trajectory_result` from the child controller action
+- `move_cartesian_line_goal`, `move_cartesian_line_cancel`
+- `move_cartesian_delta_goal`, `move_cartesian_delta_cancel`
+- `trajectory_feedback[/<group_name>]`, `trajectory_result[/<group_name>]` from the child controllers
 
 Outputs:
 
 - `move_joints_feedback`, `move_joints_result`
 - `move_pose_feedback`, `move_pose_result`
-- `trajectory_goal`, `trajectory_cancel`
+- `move_cartesian_line_feedback`, `move_cartesian_line_result`
+- `move_cartesian_delta_feedback`, `move_cartesian_delta_result`
+- `trajectory_goal`, `trajectory_cancel` when `use_group_trajectory_ports` is `false`
+- `trajectory_goal/<group_name>`, `trajectory_cancel/<group_name>` when it is `true`
 
 Every Action event uses Dora `goal_id` metadata. Results additionally carry lowercase
 `goal_status = succeeded | aborted | canceled`. Outbound Dora metadata is flat, while inbound
 handling accepts both flat metadata and a `parameters` envelope for compatibility.
 
+`use_group_trajectory_ports` is an opt-in YAML boolean (default `false`); set it to `true` when multiple groups route to separate controllers, so a dual-arm dataflow routes `trajectory_goal/right_arm` and
+`trajectory_goal/left_arm` to independent controllers while a single-group deployment keeps the
+legacy flat ports. Inbound `trajectory_feedback/...` and `trajectory_result/...` are always accepted
+with or without the group suffix; child goal IDs are what select the owning group.
+
+## Multi-group concurrency
+
+Each configured group owns one execution slot, so `right_arm` and `left_arm` execute at the same
+time and cancel independently:
+
+- a second goal for a group that is already executing is rejected with `BUSY`;
+- a goal for a group whose joints overlap an executing group (for example `whole_body` sharing
+  joints with `right_arm`) is also rejected with `BUSY`, with the shared joint names in the message;
+- independent groups are admitted concurrently, and every feedback/result/tick output carries the
+  owning `group_name` so the Dora adapter can route it to the matching ports.
+
+The Tool endpoint mirrors the same rule per `group_name` and reports `RESOURCE_BUSY` (retryable) so
+Tool callers never confuse a same-group conflict with a permanent failure.
+
+## Operations
+
+### `move_joints`
+
+Complete, exactly ordered joint target for one group.
+
+### `move_pose`
+
+Cartesian pose target resolved with bounded multi-seed IK, then executed as one synchronized quintic
+joint trajectory.
+
+### `move_cartesian_line`
+
+A straight Cartesian segment from the measured TCP pose to `target_pose`:
+
+- the segment is interpolated with `5 mm` position steps and `Slerp` orientation steps;
+- every waypoint is solved with `forge_kinematics.plan_cartesian_line`, whose only IK seed is the
+  previous waypoint, so a singular branch flip is rejected as `JOINT_JUMP_DETECTED` before any
+  physical motion;
+- the dense waypoint path is kept and time-parameterized by a quintic normalized arc progress
+  (`plan_waypoint_quintic_trajectory`), using the exact chain rule
+  `dq/dt = (dq/du) * (du/dt)` and a duration chosen from the scaled joint velocity and acceleration
+  limits;
+- waypoint numerical acceptance (`1 mm`, `0.01 rad`) is tighter than the physical completion
+  tolerance so per-waypoint error cannot bow the executed path.
+
+`JOINT_JUMP_DETECTED` is not a valid `forge_msgs.MovePoseResult.error_code`, so the Dora wire carries
+`PLANNING_FAILED` with a `JOINT_JUMP_DETECTED: ...` message prefix; the Tool endpoint maps that prefix
+back to `JOINT_JUMP_DETECTED` (non-retryable) for callers.
+
+### `move_cartesian_delta`
+
+An atomic relative micro-motion for low-level primitives:
+
+- the measured start transform is composed with `translation_m` and `axis_angle_rad` while the group
+  execution slot is held, so no other motion can slip into the measure-then-plan window;
+- `translation_frame` / `rotation_frame` accept `"base"` (or the configured `base_frame`) and
+  `"tcp"` (or the configured `tip_frame`); anything else is `INVALID_FRAME`. Base-frame deltas are
+  left-multiplied, tool-frame deltas are right-multiplied;
+- the start state must be stationary: any joint above `start_velocity_tolerance` rejects the goal
+  with `PLANNING_FAILED`;
+- the resulting target is executed as the same validated straight line.
+
+Only geometric motion is exposed; this package provides no grasp, gripper, or tool-specific concept.
+
 ## Version 0.1 behavior
 
-- one active motion goal across all configured groups;
+- one active motion goal **per group**, independent across groups;
 - complete, exactly ordered joint goals; partial-joint goals are rejected;
 - fresh complete state is required, while incoming `JointState` may contain extra/reordered joints;
+- a measured start joint that is a few milliradians outside the URDF range (real Piper `joint3` at
+  rest) is clamped within `0.05 rad` for the IK seed while the trajectory still starts at the
+  measured state; anything further outside the range is `JOINT_LIMIT_VIOLATION`;
 - a goal is rejected if measured start velocity exceeds the configured tolerance;
 - URDF position limits are authoritative through `forge-kinematics`;
 - velocity and acceleration limits come from motion configuration;
@@ -62,8 +137,8 @@ handling accepts both flat metadata and a `parameters` envelope for compatibilit
 - BUSY, active duplicate, same-ID conflict, bounded result cache, and terminal retry semantics match
   the Forge joint trajectory controller.
 
-This package does not provide collision checking, a planning scene, Cartesian paths, OMPL,
-streaming servo control, or hard real-time motor control.
+This package does not provide collision checking, a planning scene, OMPL, streaming servo control,
+or hard real-time motor control.
 
 ## IK defaults and fallback
 
@@ -71,7 +146,7 @@ Version 0.1.1 uses these defaults, including when a field is omitted from YAML:
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
-| `planning_timeout_ms` | 1000 | Total budget for one IK request |
+| `planning_timeout_ms` | 1000 | Total budget for one IK request or one Cartesian line |
 | `ik_position_tolerance_scale` | 0.5 | Numerical position tolerance / physical completion tolerance |
 | `ik_position_tolerance_max_m` | 0.002 | Upper bound on numerical position tolerance |
 | `ik_orientation_weight` | 0.01 | Orientation cost weight; acceptance still uses the requested angular tolerance |
@@ -106,21 +181,35 @@ under `tests/` and `scripts/benchmark_ik.py` for offline validation.
 forge-motion-server --config motion_server.yaml
 ```
 
+```yaml
+groups:
+  right_arm:
+    joint_names: [joint1, joint2, joint3, joint4, joint5, joint6]
+    urdf_path: assets/piper_with_gripper.urdf
+    base_frame: arm_base
+    tip_frame: tcp
+    max_velocity: {joint1: 1.5, joint2: 1.5, joint3: 1.5, joint4: 1.5, joint5: 1.5, joint6: 1.5}
+    max_acceleration: {joint1: 3.0, joint2: 3.0, joint3: 3.0, joint4: 3.0, joint5: 3.0, joint6: 3.0}
+  left_arm:
+    # ...
+use_group_trajectory_ports: true   # optional; opt-in per-group trajectory ports (default false)
+```
+
 See `motion/examples/piper_fake_plant/` for a real four-process Dora smoke using Piper URDF
 FK/IK, the Forge joint trajectory controller, and a fake position plant.
 
 ## Tool policy node
 
-The Motion Action policy node exposes `motion.server/move_joints|move_pose` through the Forge Tool
-protocol without changing `MotionServer` semantics:
+The Motion Action policy node exposes `motion.server/move_joints|move_pose|move_cartesian_line|move_cartesian_delta`
+through the Forge Tool protocol without changing `MotionServer` semantics:
 
 ```text
 Forge Action Tool Wire
-        -> MotionActionEndpoint
-        -> Dora MoveJoints / MovePose Action
+        -> MotionActionEndpoint (one concurrency slot per group_name)
+        -> Dora Motion Action goals/cancels
         -> MotionServer
-             -> IK and motion planning
-             -> FollowJointTrajectory orchestration
+             -> IK, straight-line and delta planning
+             -> FollowJointTrajectory orchestration per group
              -> settling and residual validation
 ```
 
@@ -131,18 +220,31 @@ residual validation. Those remain exclusively in `MotionServer`.
 
 Unlike the one-shot Relative Pose Query, the existing Dora Motion Action is retained as a separate
 process boundary so native Dora callers can use MotionServer without Forge Tool/Gateway
-dependencies. This is a deployment decision, not a different layering model: both providers use an
-Endpoint adapter over a protocol-independent domain implementation.
+dependencies. This is a deployment decision, not a different layering model.
 
 ```bash
 forge-motion-action-policy
 ```
 
 It implements start, cancel, status, result, and rate-limited events while delegating all planning
-and execution to the existing MotionServer Dora actions.
+and execution to the existing MotionServer Dora actions. A second goal for a group that is already
+executing returns retryable `RESOURCE_BUSY`; the same error is produced when MotionServer answers
+`BUSY` because another group shares joints with the requested one.
 
 See [TOOL_ENDPOINTS.md](TOOL_ENDPOINTS.md) for the Action descriptor, strict arguments, outputs, and
 ToolSpec example. Relative-to-absolute pose resolution is owned by the standalone
 [relative pose policy node](../../../policy_node/relative_pose_policy_node/README.md); its
 [Query contract](../../../policy_node/relative_pose_policy_node/TOOL_CONTRACTS.md) documents the
 relative input and absolute target-pose result.
+
+## Tests
+
+```bash
+pytest
+```
+
+`tests/test_multigroup_and_cartesian.py` covers concurrent dual-arm execution on group trajectory
+ports, same-group and shared-joint rejection, straight-line accuracy on the Piper URDF (`< 1.5 mm`
+deviation from the ideal 3D line, `< 0.02 rad` orientation error), unreachable and singular line
+rejection, base/tool-frame relative deltas, per-group cancel isolation, the JSON wire codec, and the
+waypoint quintic parameterization.

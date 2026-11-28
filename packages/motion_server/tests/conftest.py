@@ -2,9 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 from forge_motion_server.config import MotionGroupConfig, MotionServerConfig
-from forge_motion_server.kinematics import InverseKinematicsOutcome
+from forge_motion_server.kinematics import (
+    CartesianLineOutcome,
+    ForgeKinematicsAdapter,
+    InverseKinematicsOutcome,
+    pose_to_matrix,
+)
 from forge_motion_server.server import MotionServer
 from forge_msgs import MoveJointsGoal, MovePoseGoal, Pose
 
@@ -17,12 +23,22 @@ class FakeKinematics:
             positions=(0.2, -0.1, 0.3),
         )
         self.inverse_calls = 0
+        self.line_calls = 0
 
     def validate_positions(self, group_name: str, positions: tuple[float, ...]) -> None:
         if group_name != "arm":
             raise ValueError("unknown group")
         if len(positions) != 3 or any(abs(value) > 2.0 for value in positions):
             raise ValueError("position outside fake joint limits")
+
+    def clamp_seed(
+        self,
+        group_name: str,
+        positions: tuple[float, ...],
+        tolerance_rad: float = 0.05,
+    ) -> tuple[float, ...]:
+        self.validate_positions(group_name, positions)
+        return tuple(float(value) for value in positions)
 
     def inverse(
         self,
@@ -38,6 +54,49 @@ class FakeKinematics:
 
     def forward(self, group_name: str, positions: tuple[float, ...]) -> Pose:
         return Pose(x=positions[0], y=positions[1], z=positions[2])
+
+    def forward_matrix(self, group_name: str, positions: tuple[float, ...]) -> np.ndarray:
+        return pose_to_matrix(self.forward(group_name, positions))
+
+    def plan_line(
+        self,
+        group_name: str,
+        start_positions: tuple[float, ...],
+        target_pose_in_base: np.ndarray,
+        *,
+        step_m: float,
+        step_rad: float,
+        max_step_dq_rad: float,
+        position_tolerance_m: float,
+        orientation_tolerance_rad: float,
+        timeout_ns: int,
+    ) -> CartesianLineOutcome:
+        self.line_calls += 1
+        self.validate_positions(group_name, start_positions)
+        waypoints = (tuple(float(value) for value in start_positions),) * 2
+        return CartesianLineOutcome(
+            ok=True,
+            error_code=None,
+            waypoints=waypoints,
+            max_step_dq_rad=0.0,
+            failed_fraction=None,
+        )
+
+
+@pytest.fixture
+def adapter() -> ForgeKinematicsAdapter:
+    """Real six-joint bounded arm used by the IK, Cartesian and preflight suites."""
+    group = MotionGroupConfig(
+        name="piper_arm",
+        joint_names=tuple(f"joint{i}" for i in range(1, 7)),
+        urdf_path=Path(__file__).parent / "fixtures" / "bounded_arm.urdf",
+        base_frame="arm_base",
+        tip_frame="tcp",
+        max_velocity=(1.5,) * 6,
+        max_acceleration=(3.0,) * 6,
+        ik_max_solution_joint_displacement=8.0,
+    )
+    return ForgeKinematicsAdapter(MotionServerConfig(groups={"piper_arm": group}))
 
 
 @pytest.fixture

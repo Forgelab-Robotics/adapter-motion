@@ -28,8 +28,20 @@ from forge_tool.dora import (
 
 from .action_endpoint import ACTION_DESCRIPTOR, MotionActionEndpoint
 from .endpoint_lease import EndpointLease
+from .models import CartesianDeltaGoal, CartesianLineGoal
 
 logger = logging.getLogger(__name__)
+
+ParentGoal = MoveJointsGoal | MovePoseGoal | CartesianLineGoal | CartesianDeltaGoal
+
+JOINT_FEEDBACK_PORTS = frozenset({"move_joints_feedback"})
+JOINT_RESULT_PORTS = frozenset({"move_joints_result"})
+POSE_FEEDBACK_PORTS = frozenset(
+    {"move_pose_feedback", "move_cartesian_line_feedback", "move_cartesian_delta_feedback"}
+)
+POSE_RESULT_PORTS = frozenset(
+    {"move_pose_result", "move_cartesian_line_result", "move_cartesian_delta_result"}
+)
 
 
 def _parameters(event: dict[str, Any]) -> dict[str, Any]:
@@ -129,17 +141,17 @@ class MotionActionPolicyRunner(_PolicyRunner):
         super().__init__(
             node,
             ACTION_DESCRIPTOR,
-            {"move_joints": self.endpoint, "move_pose": self.endpoint},
+            {
+                "move_joints": self.endpoint,
+                "move_pose": self.endpoint,
+                "move_cartesian_line": self.endpoint,
+                "move_cartesian_delta": self.endpoint,
+            },
             endpoint_instance_id=endpoint_instance_id,
             clock=clock,
         )
 
-    def _send_goal(
-        self,
-        kind: str,
-        goal_id: str,
-        goal: MoveJointsGoal | MovePoseGoal,
-    ) -> None:
+    def _send_goal(self, kind: str, goal_id: str, goal: ParentGoal) -> None:
         self.node.send_output(f"{kind}_goal", goal.to_arrow(), metadata={"goal_id": goal_id})
 
     def _send_cancel(self, kind: str, goal_id: str) -> None:
@@ -172,21 +184,21 @@ class MotionActionPolicyRunner(_PolicyRunner):
         try:
             if input_id == "tool_in":
                 self._handle_tool(event["value"])
-            elif input_id in ("move_joints_feedback", "move_pose_feedback"):
+            elif input_id in JOINT_FEEDBACK_PORTS | POSE_FEEDBACK_PORTS:
                 goal_id = str(_parameters(event).get("goal_id", ""))
                 feedback = (
                     MoveJointsFeedback.from_arrow(event["value"])
-                    if input_id == "move_joints_feedback"
+                    if input_id in JOINT_FEEDBACK_PORTS
                     else MovePoseFeedback.from_arrow(event["value"])
                 )
                 self._async.run(self.endpoint.handle_feedback(goal_id, feedback))
-            elif input_id in ("move_joints_result", "move_pose_result"):
+            elif input_id in JOINT_RESULT_PORTS | POSE_RESULT_PORTS:
                 parameters = _parameters(event)
                 goal_id = str(parameters.get("goal_id", ""))
                 goal_status = str(parameters.get("goal_status", ""))
                 result = (
                     MoveJointsResult.from_arrow(event["value"])
-                    if input_id == "move_joints_result"
+                    if input_id in JOINT_RESULT_PORTS
                     else MovePoseResult.from_arrow(event["value"])
                 )
                 self._async.run(self.endpoint.handle_result(goal_id, result, goal_status))

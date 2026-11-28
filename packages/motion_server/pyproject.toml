@@ -1,7 +1,7 @@
 [project]
 name = "forge-motion-server"
-version = "2.0.0"
-description = "Dora MoveJoints and MovePose action server for Forge robotics dataflows."
+version = "2.1.0"
+description = "Multi-group Dora motion action server: MoveJoints, MovePose, straight Cartesian lines and atomic relative deltas."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

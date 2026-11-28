@@ -43,7 +43,10 @@ from forge_tool import (
     ToolResultResponse,
 )
 
+from .models import CartesianDeltaGoal, CartesianLineGoal, Vector3
+
 ACTION_ENDPOINT_ID = "motion.server"
+OPERATION_MAX_CONCURRENCY = 8
 logger = logging.getLogger(__name__)
 ACTION_DESCRIPTOR = ToolEndpointDescriptor(
     protocol_version=TOOL_ENDPOINT_PROTOCOL,
@@ -54,20 +57,40 @@ ACTION_DESCRIPTOR = ToolEndpointDescriptor(
             semantics="action",
             cancellable=True,
             status_supported=True,
-            max_concurrency=1,
+            max_concurrency=OPERATION_MAX_CONCURRENCY,
         ),
         ToolOperationDescriptor(
             name="move_pose",
             semantics="action",
             cancellable=True,
             status_supported=True,
-            max_concurrency=1,
+            max_concurrency=OPERATION_MAX_CONCURRENCY,
+        ),
+        ToolOperationDescriptor(
+            name="move_cartesian_line",
+            semantics="action",
+            cancellable=True,
+            status_supported=True,
+            max_concurrency=OPERATION_MAX_CONCURRENCY,
+        ),
+        ToolOperationDescriptor(
+            name="move_cartesian_delta",
+            semantics="action",
+            cancellable=True,
+            status_supported=True,
+            max_concurrency=OPERATION_MAX_CONCURRENCY,
         ),
     ),
 )
 
-ActionKind = Literal["move_joints", "move_pose"]
-GoalSender = Callable[[ActionKind, str, MoveJointsGoal | MovePoseGoal], None]
+ActionKind = Literal[
+    "move_joints",
+    "move_pose",
+    "move_cartesian_line",
+    "move_cartesian_delta",
+]
+ParentGoal = MoveJointsGoal | MovePoseGoal | CartesianLineGoal | CartesianDeltaGoal
+GoalSender = Callable[[ActionKind, str, ParentGoal], None]
 CancelSender = Callable[[ActionKind, str], None]
 
 
@@ -116,6 +139,10 @@ def _string(value: Any, name: str) -> str:
     return value
 
 
+def _optional_string(value: Any, name: str) -> str | None:
+    return None if value is None else _string(value, name)
+
+
 def _float_list(value: Any, name: str) -> list[float]:
     if not isinstance(value, list) or not value:
         raise _endpoint_error("MOTION_INVALID_GOAL", f"{name} must be a non-empty array")
@@ -132,7 +159,14 @@ def _pose(value: Any) -> Pose:
     return Pose(**{name: _number(value[name], f"target_pose.{name}") for name in fields})
 
 
-def _goal(kind: ActionKind, arguments: Mapping[str, Any]) -> MoveJointsGoal | MovePoseGoal:
+def _vector3(value: Any, name: str) -> Vector3:
+    fields = {"x", "y", "z"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise _endpoint_error("MOTION_INVALID_GOAL", f"{name} must contain exactly x, y, z")
+    return Vector3(**{field: _number(value[field], f"{name}.{field}") for field in fields})
+
+
+def _goal(kind: ActionKind, arguments: Mapping[str, Any]) -> ParentGoal:
     common_optional = {"requested_duration_ms"}
     if kind == "move_joints":
         required = {
@@ -166,35 +200,119 @@ def _goal(kind: ActionKind, arguments: Mapping[str, Any]) -> MoveJointsGoal | Mo
             requested_duration_ns=_optional_duration_ns(arguments.get("requested_duration_ms")),
         )
 
-    required = {
-        "group_name",
-        "reference_frame",
-        "target_frame",
-        "target_pose",
+    if kind == "move_pose":
+        required = {
+            "group_name",
+            "reference_frame",
+            "target_frame",
+            "target_pose",
+            "velocity_scale",
+            "acceleration_scale",
+            "position_tolerance_m",
+            "orientation_tolerance_rad",
+        }
+        _strict(arguments, required, common_optional)
+        return MovePoseGoal(
+            group_name=_string(arguments["group_name"], "group_name"),
+            reference_frame=_string(arguments["reference_frame"], "reference_frame"),
+            target_frame=_string(arguments["target_frame"], "target_frame"),
+            target_pose=_pose(arguments["target_pose"]),
+            velocity_scale=_number(arguments["velocity_scale"], "velocity_scale", positive=True),
+            acceleration_scale=_number(
+                arguments["acceleration_scale"], "acceleration_scale", positive=True
+            ),
+            requested_duration_ns=_optional_duration_ns(arguments.get("requested_duration_ms")),
+            position_tolerance_m=_number(
+                arguments["position_tolerance_m"], "position_tolerance_m", positive=True
+            ),
+            orientation_tolerance_rad=_number(
+                arguments["orientation_tolerance_rad"],
+                "orientation_tolerance_rad",
+                positive=True,
+            ),
+        )
+
+    cartesian_optional = {
+        "step_m",
+        "step_rad",
+        "max_step_dq_rad",
         "velocity_scale",
         "acceleration_scale",
         "position_tolerance_m",
         "orientation_tolerance_rad",
+        "requested_duration_ms",
     }
-    _strict(arguments, required, common_optional)
-    return MovePoseGoal(
+    if kind == "move_cartesian_line":
+        _strict(
+            arguments,
+            {"group_name", "target_pose"},
+            cartesian_optional | {"reference_frame", "target_frame"},
+        )
+        return CartesianLineGoal(
+            group_name=_string(arguments["group_name"], "group_name"),
+            target_pose=_pose(arguments["target_pose"]),
+            reference_frame=_optional_string(arguments.get("reference_frame"), "reference_frame"),
+            target_frame=_optional_string(arguments.get("target_frame"), "target_frame"),
+            step_m=_number(arguments.get("step_m", 0.005), "step_m", positive=True),
+            step_rad=_number(arguments.get("step_rad", 0.05), "step_rad", positive=True),
+            max_step_dq_rad=_number(
+                arguments.get("max_step_dq_rad", 0.15), "max_step_dq_rad", positive=True
+            ),
+            velocity_scale=_number(
+                arguments.get("velocity_scale", 0.35), "velocity_scale", positive=True
+            ),
+            acceleration_scale=_number(
+                arguments.get("acceleration_scale", 0.35), "acceleration_scale", positive=True
+            ),
+            position_tolerance_m=_number(
+                arguments.get("position_tolerance_m", 0.004),
+                "position_tolerance_m",
+                positive=True,
+            ),
+            orientation_tolerance_rad=_number(
+                arguments.get("orientation_tolerance_rad", 0.08),
+                "orientation_tolerance_rad",
+                positive=True,
+            ),
+            requested_duration_ns=_optional_duration_ns(arguments.get("requested_duration_ms")),
+        )
+
+    _strict(
+        arguments,
+        {"group_name", "translation_m"},
+        cartesian_optional | {"translation_frame", "rotation_frame", "axis_angle_rad"},
+    )
+    axis_angle = arguments.get("axis_angle_rad")
+    return CartesianDeltaGoal(
         group_name=_string(arguments["group_name"], "group_name"),
-        reference_frame=_string(arguments["reference_frame"], "reference_frame"),
-        target_frame=_string(arguments["target_frame"], "target_frame"),
-        target_pose=_pose(arguments["target_pose"]),
-        velocity_scale=_number(arguments["velocity_scale"], "velocity_scale", positive=True),
-        acceleration_scale=_number(
-            arguments["acceleration_scale"], "acceleration_scale", positive=True
+        translation_m=_vector3(arguments["translation_m"], "translation_m"),
+        translation_frame=_string(
+            arguments.get("translation_frame", "base"), "translation_frame"
         ),
-        requested_duration_ns=_optional_duration_ns(arguments.get("requested_duration_ms")),
+        rotation_frame=_string(arguments.get("rotation_frame", "tcp"), "rotation_frame"),
+        axis_angle_rad=None if axis_angle is None else _vector3(axis_angle, "axis_angle_rad"),
+        step_m=_number(arguments.get("step_m", 0.005), "step_m", positive=True),
+        step_rad=_number(arguments.get("step_rad", 0.05), "step_rad", positive=True),
+        max_step_dq_rad=_number(
+            arguments.get("max_step_dq_rad", 0.15), "max_step_dq_rad", positive=True
+        ),
+        velocity_scale=_number(
+            arguments.get("velocity_scale", 0.30), "velocity_scale", positive=True
+        ),
+        acceleration_scale=_number(
+            arguments.get("acceleration_scale", 0.30), "acceleration_scale", positive=True
+        ),
         position_tolerance_m=_number(
-            arguments["position_tolerance_m"], "position_tolerance_m", positive=True
+            arguments.get("position_tolerance_m", 0.004),
+            "position_tolerance_m",
+            positive=True,
         ),
         orientation_tolerance_rad=_number(
-            arguments["orientation_tolerance_rad"],
+            arguments.get("orientation_tolerance_rad", 0.08),
             "orientation_tolerance_rad",
             positive=True,
         ),
+        requested_duration_ns=_optional_duration_ns(arguments.get("requested_duration_ms")),
     )
 
 
@@ -204,10 +322,23 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _terminal_error(code: str, message: str) -> ToolError:
+    """Map one MotionServer terminal result onto a Forge Tool error."""
+    if message.startswith("JOINT_JUMP_DETECTED:"):
+        # A singular Cartesian path is a deterministic planning rejection, not a busy retry.
+        return ToolError(code="JOINT_JUMP_DETECTED", message=message, retryable=False)
+    if code == "BUSY":
+        # MotionServer keeps the Forge 2.x motion-domain code; the Tool layer speaks
+        # the shared primitive resource vocabulary.
+        return ToolError(code="RESOURCE_BUSY", message=message, retryable=True)
+    return ToolError(code=code, message=message, retryable=False)
+
+
 @dataclass(slots=True)
 class _Execution:
     key: ToolExecutionKey
     kind: ActionKind
+    group_name: str
     goal_id: str
     arguments_json: str
     emitter: ToolEventEmitter
@@ -226,7 +357,13 @@ class ActionShutdownOutcome:
 
 
 class MotionActionEndpoint:
-    """Action SPI implementation that delegates planning/execution to MotionServer."""
+    """Action SPI implementation with one independent concurrency slot per motion group.
+
+    Two different groups may execute simultaneously (for example ``right_arm`` and
+    ``left_arm``); a second goal for a group that is already executing is rejected
+    with ``RESOURCE_BUSY`` (retryable). Retrying one ``ToolExecutionKey`` with
+    identical arguments is idempotent and never resends.
+    """
 
     def __init__(
         self,
@@ -248,8 +385,25 @@ class MotionActionEndpoint:
         self._epoch_ms = epoch_ms
         self._executions: OrderedDict[ToolExecutionKey, _Execution] = OrderedDict()
         self._by_goal_id: dict[str, ToolExecutionKey] = {}
-        self._active: ToolExecutionKey | None = None
+        self._active_by_group: dict[str, ToolExecutionKey] = {}
         self._accepting = True
+
+    @property
+    def active_group_names(self) -> tuple[str, ...]:
+        """Return the motion groups that currently hold an execution slot."""
+        return tuple(self._active_by_group)
+
+    def is_group_active(self, group_name: str) -> bool:
+        """Report whether one motion group currently has an active execution."""
+        return group_name in self._active_by_group
+
+    def group_for_goal(self, goal_id: str) -> str | None:
+        """Return the motion group that owns one goal ID, if it is still retained."""
+        key = self._by_goal_id.get(goal_id)
+        if key is None:
+            return None
+        execution = self._executions.get(key)
+        return None if execution is None else execution.group_name
 
     async def start(
         self,
@@ -258,7 +412,12 @@ class MotionActionEndpoint:
         events: ToolEventEmitter,
     ) -> ToolAccepted:
         kind = context.operation
-        if kind not in ("move_joints", "move_pose"):
+        if kind not in (
+            "move_joints",
+            "move_pose",
+            "move_cartesian_line",
+            "move_cartesian_delta",
+        ):
             raise _endpoint_error("FORGE_PROTOCOL_UNKNOWN_OPERATION", f"unknown operation {kind!r}")
         if not self._accepting:
             raise _endpoint_error(
@@ -280,12 +439,12 @@ class MotionActionEndpoint:
                     "FORGE_EXECUTION_CONFLICT",
                     "execution key was already used with different action arguments",
                 )
-            return ToolAccepted(details={"goal_id": existing.goal_id, "idempotent": True})
-        if self._active is not None:
-            raise _endpoint_error(
-                "BUSY",
-                "motion server already has an active goal",
-                retryable=True,
+            return ToolAccepted(
+                details={
+                    "goal_id": existing.goal_id,
+                    "group_name": existing.group_name,
+                    "idempotent": True,
+                }
             )
         try:
             goal = _goal(kind, request.arguments)
@@ -293,57 +452,70 @@ class MotionActionEndpoint:
             raise
         except (TypeError, ValueError) as exc:
             raise _endpoint_error("MOTION_INVALID_GOAL", str(exc)) from exc
+        group_name = goal.group_name
+        active = self._active_by_group.get(group_name)
+        if active is not None:
+            raise _endpoint_error(
+                "RESOURCE_BUSY",
+                f"motion group {group_name!r} already has an active goal",
+                retryable=True,
+            )
         goal_id = goal_id_for_key(key)
-        execution = _Execution(key, kind, goal_id, arguments_json, events)
+        execution = _Execution(key, kind, group_name, goal_id, arguments_json, events)
         self._executions[key] = execution
         self._by_goal_id[goal_id] = key
-        self._active = key
+        self._active_by_group[group_name] = key
         try:
             self._send_goal(kind, goal_id, goal)
         except Exception:
             self._executions.pop(key, None)
             self._by_goal_id.pop(goal_id, None)
-            self._active = None
+            self._active_by_group.pop(group_name, None)
             raise
         execution.phase = "running"
-        return ToolAccepted(details={"goal_id": goal_id, "idempotent": False})
+        return ToolAccepted(
+            details={
+                "goal_id": goal_id,
+                "group_name": group_name,
+                "idempotent": False,
+            }
+        )
 
     def begin_shutdown(self) -> ActionShutdownOutcome:
         """Stop admission and request cancellation without claiming terminal completion."""
         self._accepting = False
-        if self._active is None:
+        active = [
+            self._executions[key]
+            for key in self._active_by_group.values()
+            if key in self._executions
+        ]
+        if not active:
             return ActionShutdownOutcome(
                 active_goal_id=None,
                 cancel_requested=False,
                 terminal_confirmed=True,
             )
-        execution = self._executions[self._active]
-        if execution.result is not None:
-            return ActionShutdownOutcome(
-                active_goal_id=execution.goal_id,
-                cancel_requested=False,
-                terminal_confirmed=True,
-            )
-        if execution.phase == "stopping":
-            return ActionShutdownOutcome(
-                active_goal_id=execution.goal_id,
-                cancel_requested=True,
-                terminal_confirmed=False,
-            )
-        try:
-            self._send_cancel(execution.kind, execution.goal_id)
-        except Exception:
-            logger.exception("failed to request cancellation during Action endpoint shutdown")
-            return ActionShutdownOutcome(
-                active_goal_id=execution.goal_id,
-                cancel_requested=False,
-                terminal_confirmed=False,
-            )
-        execution.phase = "stopping"
+        goal_ids = [execution.goal_id for execution in active]
+        cancel_requested = False
+        terminal_confirmed = True
+        for execution in active:
+            if execution.result is not None:
+                continue
+            terminal_confirmed = False
+            if execution.phase == "stopping":
+                cancel_requested = True
+                continue
+            try:
+                self._send_cancel(execution.kind, execution.goal_id)
+            except Exception:
+                logger.exception("failed to request cancellation during Action endpoint shutdown")
+                continue
+            execution.phase = "stopping"
+            cancel_requested = True
         return ActionShutdownOutcome(
-            active_goal_id=execution.goal_id,
-            cancel_requested=True,
-            terminal_confirmed=False,
+            active_goal_id=goal_ids[0] if len(goal_ids) == 1 else None,
+            cancel_requested=cancel_requested,
+            terminal_confirmed=terminal_confirmed,
         )
 
     async def cancel(
@@ -367,7 +539,11 @@ class MotionActionEndpoint:
         return ToolControlResponse(
             command="cancel",
             status="accepted",
-            details={"goal_id": execution.goal_id, "reason": reason},
+            details={
+                "goal_id": execution.goal_id,
+                "group_name": execution.group_name,
+                "reason": reason,
+            },
         )
 
     async def status(self, key: ToolExecutionKey) -> ToolExecutionStatus:
@@ -385,7 +561,11 @@ class MotionActionEndpoint:
             error=execution.result.error
             if execution.phase in ("failed", "unknown") and execution.result is not None
             else None,
-            details={"goal_id": execution.goal_id, "operation": execution.kind},
+            details={
+                "goal_id": execution.goal_id,
+                "group_name": execution.group_name,
+                "operation": execution.kind,
+            },
         )
 
     async def result(self, key: ToolExecutionKey) -> ToolResultResponse:
@@ -413,6 +593,7 @@ class MotionActionEndpoint:
             type="progress",
             data={
                 "goal_id": goal_id,
+                "group_name": execution.group_name,
                 "phase": feedback.phase,
                 "progress": feedback.progress,
                 "elapsed_ms": feedback.elapsed_ns / 1_000_000,
@@ -433,7 +614,11 @@ class MotionActionEndpoint:
         execution = self._execution_for_goal(goal_id)
         if execution is None or execution.result is not None:
             return
-        outputs = {"goal_id": goal_id, "motion_result": _jsonable(result)}
+        outputs = {
+            "goal_id": goal_id,
+            "group_name": execution.group_name,
+            "motion_result": _jsonable(result),
+        }
         code = result.error_code
         if goal_status == "succeeded" and code == "SUCCESS":
             execution.phase = "completed"
@@ -444,12 +629,13 @@ class MotionActionEndpoint:
             execution.result = ToolResult(status="cancelled", outputs=outputs)
             event_type = "cancelled"
         else:
-            error = ToolError(code=code, message=result.message, retryable=code == "BUSY")
+            error = _terminal_error(code, result.message)
             execution.phase = "failed"
             execution.result = ToolResult(status="failed", outputs=outputs, error=error)
             event_type = "executor_failed"
-        if self._active == execution.key:
-            self._active = None
+            code = error.code
+        if self._active_by_group.get(execution.group_name) == execution.key:
+            del self._active_by_group[execution.group_name]
         try:
             await execution.emitter.emit(
                 ToolEvent(type=event_type, data={"goal_id": goal_id, "error_code": code})
