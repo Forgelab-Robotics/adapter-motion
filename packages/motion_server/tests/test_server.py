@@ -318,3 +318,67 @@ def test_move_pose_rejects_frame_ik_failure_and_final_pose_error(
 
     terminal = server.tick(700_000_000)
     assert terminal.move_pose_result.error_code == "FINAL_POSE_TOLERANCE_VIOLATED"
+
+
+def test_duplicate_joint_names_do_not_partially_mutate_state_cache(server) -> None:
+    server.update_joint_state(_state((0.1, 0.2, 0.3)), 10)
+    before = server.state_cache.snapshot(("j1", "j2", "j3"), 10, 200_000_000)
+    assert before is not None
+    assert server.state_cache.sample_count == 1
+
+    duplicate = JointState.model_construct(
+        name=["j1", "j2", "j3", "j1"],
+        position=[0.9, 0.9, 0.9, 0.8],
+        velocity=[0.0, 0.0, 0.0, 0.0],
+        effort=[],
+    )
+    with pytest.raises(ValueError, match="unique"):
+        server.update_joint_state(duplicate, 20)
+
+    after = server.state_cache.snapshot(("j1", "j2", "j3"), 20, 200_000_000)
+    assert after == before
+    assert server.state_cache.sample_count == 1
+    assert server.state_cache.received_ns == 10
+
+
+def test_compat_cartesian_honors_motion_group_config_ik_attempt_timeout(
+    adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from forge_motion_server._compat_cartesian import plan_cartesian_line
+
+    runtime = adapter._runtime("piper_arm")
+    observed_timeouts: list[float] = []
+    solver_cls = type(runtime.solver.primary)
+    original_solve = solver_cls.solve
+
+    def spy_solve(self, request):
+        observed_timeouts.append(request.options.timeout_s)
+        return original_solve(self, request)
+
+    monkeypatch.setattr(solver_cls, "solve", spy_solve)
+    runtime.solver.config = replace(runtime.config, ik_attempt_timeout_ms=25)
+    seed = (0.44, 1.95, -1.33, 0.0, 1.04, 2.02)
+    target = runtime.group.forward(seed).copy()
+    target[2, 3] += 0.004
+
+    outcome = plan_cartesian_line(runtime.group, runtime.solver, seed, target, timeout_s=0.5)
+
+    assert outcome.ok is True
+    assert observed_timeouts
+    assert observed_timeouts[0] == pytest.approx(0.025)
+
+
+def test_move_pose_reports_joint_limit_violation_when_start_seed_exceeds_limits(
+    server, pose_goal
+) -> None:
+    # FakeKinematics.clamp_seed rejects |q_i| > 2.0; plan_pose must report
+    # JOINT_LIMIT_VIOLATION (matching plan_cartesian and MoveJoints) rather than IK_FAILED.
+    server.update_joint_state(_state((2.5, 0.0, 0.0)), 0)
+    rejected = server.accept_move_pose("pose-seed-oob", pose_goal, 0)
+    assert rejected is not None
+    assert rejected.child_goal is None
+    assert rejected.parent_goal_status == "aborted"
+    assert rejected.move_pose_result is not None
+    assert rejected.move_pose_result.error_code == "JOINT_LIMIT_VIOLATION"

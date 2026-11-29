@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from forge_motion_server.config import (
+    MotionGroupConfig,
     MotionServerConfig,
     load_config,
     motion_server_config_from_mapping,
@@ -21,9 +22,78 @@ def test_omitted_ik_settings_load_the_validated_defaults() -> None:
     assert group.ik_position_tolerance_max_m == 0.002
     assert group.ik_orientation_weight == 0.01
     assert group.ik_damping == 0.1
-    assert group.ik_max_attempts == 8
+    assert group.ik_max_attempts == 12
     assert group.ik_attempt_timeout_ms == 80
     assert group.ik_seed_perturbation_rad == 0.35
+    assert group.delta_stationary_window_ns == 60_000_000
+    assert group.delta_stationary_max_velocity == 0.02
+
+
+def test_group_parses_and_validates_the_delta_stationary_window() -> None:
+    mapping = _mapping()
+    mapping["groups"]["arm"].update(
+        {
+            "delta_stationary_window_ms": 80,
+            "delta_stationary_max_velocity": 0.01,
+        }
+    )
+    group = motion_server_config_from_mapping(mapping).groups["arm"]
+    assert group.delta_stationary_window_ns == 80_000_000
+    assert group.delta_stationary_max_velocity == 0.01
+
+    bad_window = _mapping()
+    bad_window["groups"]["arm"]["delta_stationary_window_ms"] = 0
+    with pytest.raises(ValueError, match="delta_stationary_window_ms"):
+        motion_server_config_from_mapping(bad_window)
+
+    bad_velocity = _mapping()
+    bad_velocity["groups"]["arm"]["delta_stationary_max_velocity"] = -0.5
+    with pytest.raises(ValueError, match="delta_stationary_max_velocity"):
+        motion_server_config_from_mapping(bad_velocity)
+
+    unknown = _mapping()
+    unknown["groups"]["arm"]["delta_stationary_window"] = 1
+    with pytest.raises(ValueError, match="unknown group"):
+        motion_server_config_from_mapping(unknown)
+
+
+def test_group_config_rejects_invalid_delta_stationary_values() -> None:
+    config = motion_server_config_from_mapping(_mapping())
+    group = config.groups["arm"]
+    with pytest.raises(ValueError, match="delta_stationary_window_ns"):
+        MotionGroupConfig(
+            name=group.name,
+            joint_names=group.joint_names,
+            urdf_path=group.urdf_path,
+            base_frame=group.base_frame,
+            tip_frame=group.tip_frame,
+            max_velocity=group.max_velocity,
+            max_acceleration=group.max_acceleration,
+            delta_stationary_window_ns=0,
+        )
+    with pytest.raises(ValueError, match="delta_stationary_max_velocity"):
+        MotionGroupConfig(
+            name=group.name,
+            joint_names=group.joint_names,
+            urdf_path=group.urdf_path,
+            base_frame=group.base_frame,
+            tip_frame=group.tip_frame,
+            max_velocity=group.max_velocity,
+            max_acceleration=group.max_acceleration,
+            delta_stationary_max_velocity=-0.01,
+        )
+    # A zero threshold is meaningful: it demands a perfect standstill.
+    still = MotionGroupConfig(
+        name=group.name,
+        joint_names=group.joint_names,
+        urdf_path=group.urdf_path,
+        base_frame=group.base_frame,
+        tip_frame=group.tip_frame,
+        max_velocity=group.max_velocity,
+        max_acceleration=group.max_acceleration,
+        delta_stationary_max_velocity=0.0,
+    )
+    assert still.delta_stationary_max_velocity == 0.0
 
 
 def test_explicit_ik_settings_override_defaults() -> None:
@@ -118,3 +188,31 @@ groups:
     config = load_config(path)
 
     assert config.groups["arm"].urdf_path == (tmp_path / "assets/robot.urdf").resolve()
+
+
+def test_repo_root_config_example_yaml_loads_cleanly() -> None:
+    from forge_motion_server.kinematics import ForgeKinematicsAdapter
+
+    repo_root = Path(__file__).resolve().parents[3]
+    example_path = repo_root / "config.example.yaml"
+    assert example_path.is_file()
+
+    config = load_config(example_path)
+
+    assert config.state_timeout_ns == 200_000_000
+    assert config.planning_timeout_ns == 1_000_000_000
+    assert config.execution_timeout_margin_ns == 2_000_000_000
+    assert config.final_state_timeout_ns == 200_000_000
+    assert config.child_cancel_retry_ns == 100_000_000
+    assert config.child_cancel_timeout_ns == 1_000_000_000
+    assert config.result_cache_size == 128
+    assert config.use_group_trajectory_ports is False
+    assert "right_arm" in config.groups
+    group = config.groups["right_arm"]
+    assert group.urdf_path.is_file()
+    assert group.ik_max_attempts == 12
+    assert group.delta_stationary_window_ns == 60_000_000
+    assert group.delta_stationary_max_velocity == 0.02
+    # Verify the referenced URDF and frames also construct a live kinematic adapter.
+    adapter = ForgeKinematicsAdapter(config)
+    assert adapter.forward("right_arm", (0.0,) * 6) is not None

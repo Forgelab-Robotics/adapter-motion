@@ -31,9 +31,17 @@ class MotionGroupConfig:
     ik_position_tolerance_max_m: float = 0.002
     ik_orientation_weight: float = 0.01
     ik_damping: float = 0.1
-    ik_max_attempts: int = 8
+    # ``move_pose(observe_pose)`` leaves the parked wrist on a local solution
+    # branch; crossing a ``joint4`` / ``joint6`` wrist flip needs enough numerical attempts
+    # for the full-range seed phase below to be reached inside one planning budget.
+    ik_max_attempts: int = 12
     ik_attempt_timeout_ms: int = 80
     ik_seed_perturbation_rad: float = 0.35
+    # An atomic ``move_cartesian_delta`` is only admitted while every group joint has
+    # held a continuous low-velocity window; the supervisor clock of the deployment is
+    # the ``state_timeout_ns`` freshness budget.
+    delta_stationary_window_ns: int = 60_000_000
+    delta_stationary_max_velocity: float = 0.02
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -107,6 +115,20 @@ class MotionGroupConfig:
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
+        if (
+            isinstance(self.delta_stationary_window_ns, bool)
+            or not isinstance(self.delta_stationary_window_ns, int)
+            or self.delta_stationary_window_ns <= 0
+        ):
+            raise ValueError("delta_stationary_window_ns must be a positive integer")
+        velocity_limit = self.delta_stationary_max_velocity
+        if (
+            isinstance(velocity_limit, bool)
+            or not isinstance(velocity_limit, int | float)
+            or not math.isfinite(velocity_limit)
+            or velocity_limit < 0.0
+        ):
+            raise ValueError("delta_stationary_max_velocity must be finite and non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +141,10 @@ class MotionServerConfig:
     child_cancel_retry_ns: int = 100_000_000
     child_cancel_timeout_ns: int = 1_000_000_000
     result_cache_size: int = 128
+    # Opt-in per-group Dora trajectory ports (``trajectory_goal/<group>``). Defaults
+    # to ``False`` so existing single-group and multi-group flat-port deployments keep
+    # their wire layout unchanged.
+    use_group_trajectory_ports: bool = False
 
     def __post_init__(self) -> None:
         groups = dict(self.groups)
@@ -146,6 +172,8 @@ class MotionServerConfig:
             or self.result_cache_size <= 0
         ):
             raise ValueError("result_cache_size must be a positive integer")
+        if not isinstance(self.use_group_trajectory_ports, bool):
+            raise ValueError("use_group_trajectory_ports must be a boolean")
 
 
 def load_config(path: str | Path) -> MotionServerConfig:
@@ -168,6 +196,7 @@ def motion_server_config_from_mapping(
         "child_cancel_retry_ms",
         "child_cancel_timeout_ms",
         "result_cache_size",
+        "use_group_trajectory_ports",
     }
     _reject_unknown(data, allowed, "motion server")
     raw_groups = data.get("groups")
@@ -201,6 +230,9 @@ def motion_server_config_from_mapping(
             data.get("child_cancel_timeout_ms", 1000), "child_cancel_timeout_ms"
         ),
         result_cache_size=_positive_int(data.get("result_cache_size", 128), "result_cache_size"),
+        use_group_trajectory_ports=_bool(
+            data.get("use_group_trajectory_ports", False), "use_group_trajectory_ports"
+        ),
     )
 
 
@@ -226,6 +258,8 @@ def _group_from_mapping(name: str, data: dict[str, Any], root: Path) -> MotionGr
         "ik_max_attempts",
         "ik_attempt_timeout_ms",
         "ik_seed_perturbation_rad",
+        "delta_stationary_window_ms",
+        "delta_stationary_max_velocity",
     }
     _reject_unknown(data, allowed, f"group {name!r}")
     joint_names = _string_list(data.get("joint_names"), f"groups.{name}.joint_names")
@@ -267,11 +301,18 @@ def _group_from_mapping(name: str, data: dict[str, Any], root: Path) -> MotionGr
         ik_position_tolerance_max_m=float(data.get("ik_position_tolerance_max_m", 0.002)),
         ik_orientation_weight=float(data.get("ik_orientation_weight", 0.01)),
         ik_damping=float(data.get("ik_damping", 0.1)),
-        ik_max_attempts=_positive_int(data.get("ik_max_attempts", 8), "ik_max_attempts"),
+        ik_max_attempts=_positive_int(data.get("ik_max_attempts", 12), "ik_max_attempts"),
         ik_attempt_timeout_ms=_positive_int(
             data.get("ik_attempt_timeout_ms", 80), "ik_attempt_timeout_ms"
         ),
         ik_seed_perturbation_rad=float(data.get("ik_seed_perturbation_rad", 0.35)),
+        delta_stationary_window_ns=_milliseconds_to_ns(
+            data.get("delta_stationary_window_ms", 60), "delta_stationary_window_ms"
+        ),
+        delta_stationary_max_velocity=_non_negative_float(
+            data.get("delta_stationary_max_velocity", 0.02),
+            "delta_stationary_max_velocity",
+        ),
     )
 
 
@@ -311,10 +352,25 @@ def _positive_int(value: Any, name: str) -> int:
     return value
 
 
+def _bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
 def _optional_positive_float(value: Any, name: str) -> float | None:
     if value is None:
         return None
     result = float(value)
     if not math.isfinite(result) or result <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
+    return result
+
+
+def _non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative")
     return result

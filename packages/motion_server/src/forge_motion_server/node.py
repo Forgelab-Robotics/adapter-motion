@@ -16,10 +16,43 @@ from forge_msgs import (
 
 from .config import MotionServerConfig
 from .kinematics import ForgeKinematicsAdapter, MotionKinematics
-from .models import GoalKind, GoalStatus, MotionServerOutput
+from .models import (
+    CartesianDeltaGoal,
+    CartesianLineGoal,
+    GoalKind,
+    GoalStatus,
+    MotionServerOutput,
+)
 from .server import MotionServer
 
 logger = logging.getLogger(__name__)
+
+PARENT_GOAL_PORTS: dict[str, GoalKind] = {
+    "move_joints_goal": "move_joints",
+    "move_pose_goal": "move_pose",
+    "move_cartesian_line_goal": "move_cartesian_line",
+    "move_cartesian_delta_goal": "move_cartesian_delta",
+}
+PARENT_CANCEL_PORTS: dict[str, GoalKind] = {
+    "move_joints_cancel": "move_joints",
+    "move_pose_cancel": "move_pose",
+    "move_cartesian_line_cancel": "move_cartesian_line",
+    "move_cartesian_delta_cancel": "move_cartesian_delta",
+}
+FEEDBACK_PORTS: dict[GoalKind, str] = {
+    "move_joints": "move_joints_feedback",
+    "move_pose": "move_pose_feedback",
+    "move_cartesian_line": "move_cartesian_line_feedback",
+    "move_cartesian_delta": "move_cartesian_delta_feedback",
+}
+RESULT_PORTS: dict[GoalKind, str] = {
+    "move_joints": "move_joints_result",
+    "move_pose": "move_pose_result",
+    "move_cartesian_line": "move_cartesian_line_result",
+    "move_cartesian_delta": "move_cartesian_delta_result",
+}
+TRAJECTORY_GOAL_PORT = "trajectory_goal"
+TRAJECTORY_CANCEL_PORT = "trajectory_cancel"
 
 
 class DoraNodeLike(Protocol):
@@ -46,44 +79,47 @@ class MotionServerNode:
 
         input_id = event.get("id")
         try:
-            output = self._handle_input(event, now_ns)
+            outputs = self._handle_input(event, now_ns)
         except (KeyError, TypeError, ValueError) as error:
             logger.warning("Ignoring invalid %s input: %s", input_id, error)
             return True
-        self._emit(node, output)
+        for output in outputs:
+            self._emit(node, output)
         return True
 
-    def _handle_input(self, event: dict[str, Any], now_ns: int) -> MotionServerOutput | None:
+    def _handle_input(self, event: dict[str, Any], now_ns: int) -> list[MotionServerOutput]:
         input_id = event.get("id")
+        if not isinstance(input_id, str):
+            return []
         if input_id == "joint_state":
             self.server.update_joint_state(JointState.from_arrow(event["value"]), now_ns)
-            return None
-        if input_id == "move_joints_goal":
-            return self._handle_parent_goal("move_joints", event, now_ns)
-        if input_id == "move_pose_goal":
-            return self._handle_parent_goal("move_pose", event, now_ns)
-        if input_id == "move_joints_cancel":
-            return self._handle_parent_cancel("move_joints", event, now_ns)
-        if input_id == "move_pose_cancel":
-            return self._handle_parent_cancel("move_pose", event, now_ns)
-        if input_id == "trajectory_feedback":
+            return []
+        if input_id in PARENT_GOAL_PORTS:
+            output = self._handle_parent_goal(PARENT_GOAL_PORTS[input_id], event, now_ns)
+            return [] if output is None else [output]
+        if input_id in PARENT_CANCEL_PORTS:
+            output = self._handle_parent_cancel(PARENT_CANCEL_PORTS[input_id], event, now_ns)
+            return [] if output is None else [output]
+        if _is_trajectory_port(input_id, "trajectory_feedback"):
             goal_id = _goal_id(event)
             if goal_id is None:
                 logger.warning("Ignoring trajectory_feedback without goal_id metadata")
-                return None
+                return []
             feedback = FollowJointTrajectoryFeedback.from_arrow(event["value"])
-            return self.server.handle_trajectory_feedback(goal_id, feedback, now_ns)
-        if input_id == "trajectory_result":
+            output = self.server.handle_trajectory_feedback(goal_id, feedback, now_ns)
+            return [] if output is None else [output]
+        if _is_trajectory_port(input_id, "trajectory_result"):
             goal_id = _goal_id(event)
             goal_status = _goal_status(event)
             if goal_id is None or goal_status is None:
                 logger.warning("Ignoring trajectory_result without valid action metadata")
-                return None
+                return []
             result = FollowJointTrajectoryResult.from_arrow(event["value"])
-            return self.server.handle_trajectory_result(goal_id, goal_status, result, now_ns)
+            output = self.server.handle_trajectory_result(goal_id, goal_status, result, now_ns)
+            return [] if output is None else [output]
         if input_id == "tick":
-            return self.server.tick(now_ns)
-        return None
+            return self.server.tick_all(now_ns)
+        return []
 
     def _handle_parent_goal(
         self, kind: GoalKind, event: dict[str, Any], now_ns: int
@@ -93,20 +129,19 @@ class MotionServerNode:
             logger.warning("Ignoring %s goal without goal_id metadata", kind)
             return None
         try:
-            goal = (
-                MoveJointsGoal.from_arrow(event["value"])
-                if kind == "move_joints"
-                else MovePoseGoal.from_arrow(event["value"])
-            )
+            goal = _decode_goal(kind, event["value"])
         except Exception as error:
             return self.server.reject_invalid_goal(
                 kind, goal_id, f"failed to decode {kind} goal: {error}", now_ns
             )
-        if kind == "move_joints":
-            assert isinstance(goal, MoveJointsGoal)
+        if isinstance(goal, MoveJointsGoal):
             return self.server.accept_move_joints(goal_id, goal, now_ns)
-        assert isinstance(goal, MovePoseGoal)
-        return self.server.accept_move_pose(goal_id, goal, now_ns)
+        if isinstance(goal, MovePoseGoal):
+            return self.server.accept_move_pose(goal_id, goal, now_ns)
+        if isinstance(goal, CartesianLineGoal):
+            return self.server.accept_move_cartesian_line(goal_id, goal, now_ns)
+        assert isinstance(goal, CartesianDeltaGoal)
+        return self.server.accept_move_cartesian_delta(goal_id, goal, now_ns)
 
     def _handle_parent_cancel(
         self, kind: GoalKind, event: dict[str, Any], now_ns: int
@@ -117,12 +152,9 @@ class MotionServerNode:
             return None
         return self.server.cancel_goal(kind, goal_id, now_ns)
 
-    @staticmethod
-    def _emit(node: DoraNodeLike, output: MotionServerOutput | None) -> None:
-        if output is None:
-            return
+    def _emit(self, node: DoraNodeLike, output: MotionServerOutput) -> None:
         if output.move_joints_feedback is not None:
-            _require_parent(output)
+            _require_parent(output, "move_joints")
             node.send_output(
                 "move_joints_feedback",
                 output.move_joints_feedback.to_arrow(),
@@ -131,7 +163,7 @@ class MotionServerNode:
         if output.move_pose_feedback is not None:
             _require_parent(output)
             node.send_output(
-                "move_pose_feedback",
+                FEEDBACK_PORTS[output.parent_kind],  # type: ignore[index]
                 output.move_pose_feedback.to_arrow(),
                 metadata=_action_metadata(output.parent_goal_id),
             )
@@ -139,18 +171,18 @@ class MotionServerNode:
             if output.child_goal_id is None:
                 raise ValueError("child trajectory goal requires child_goal_id")
             node.send_output(
-                "trajectory_goal",
+                self._trajectory_port(TRAJECTORY_GOAL_PORT, output),
                 output.child_goal.to_arrow(),
                 metadata=_action_metadata(output.child_goal_id),
             )
         if output.child_cancel_goal_id is not None:
             node.send_output(
-                "trajectory_cancel",
+                self._trajectory_port(TRAJECTORY_CANCEL_PORT, output),
                 pa.array([True], type=pa.bool_()),
                 metadata=_action_metadata(output.child_cancel_goal_id),
             )
         if output.move_joints_result is not None:
-            _require_terminal_parent(output)
+            _require_terminal_parent(output, "move_joints")
             node.send_output(
                 "move_joints_result",
                 output.move_joints_result.to_arrow(),
@@ -159,10 +191,33 @@ class MotionServerNode:
         if output.move_pose_result is not None:
             _require_terminal_parent(output)
             node.send_output(
-                "move_pose_result",
+                RESULT_PORTS[output.parent_kind],  # type: ignore[index]
                 output.move_pose_result.to_arrow(),
                 metadata=_action_metadata(output.parent_goal_id, output.parent_goal_status),
             )
+
+    def _trajectory_port(self, prefix: str, output: MotionServerOutput) -> str:
+        if not self.server.config.use_group_trajectory_ports:
+            return prefix
+        if output.group_name is None:
+            raise ValueError(f"per-group {prefix} routing requires a group_name")
+        return f"{prefix}/{output.group_name}"
+
+
+def _decode_goal(
+    kind: GoalKind, value: object
+) -> MoveJointsGoal | MovePoseGoal | CartesianLineGoal | CartesianDeltaGoal:
+    if kind == "move_joints":
+        return MoveJointsGoal.from_arrow(value)
+    if kind == "move_pose":
+        return MovePoseGoal.from_arrow(value)
+    if kind == "move_cartesian_line":
+        return CartesianLineGoal.from_arrow(value)
+    return CartesianDeltaGoal.from_arrow(value)
+
+
+def _is_trajectory_port(input_id: str, prefix: str) -> bool:
+    return input_id == prefix or input_id.startswith(f"{prefix}/")
 
 
 def run_dora_motion_server(
@@ -219,12 +274,19 @@ def _action_metadata(goal_id: str | None, goal_status: GoalStatus | None = None)
     return metadata
 
 
-def _require_parent(output: MotionServerOutput) -> None:
+def _require_parent(output: MotionServerOutput, expected_kind: GoalKind | None = None) -> None:
     if output.parent_kind is None or output.parent_goal_id is None:
         raise ValueError("parent feedback requires parent action identity")
+    if expected_kind is not None and output.parent_kind != expected_kind:
+        raise ValueError(f"{expected_kind} feedback requires {expected_kind} parent identity")
 
 
-def _require_terminal_parent(output: MotionServerOutput) -> None:
-    _require_parent(output)
+def _require_terminal_parent(
+    output: MotionServerOutput, expected_kind: GoalKind | None = None
+) -> None:
+    _require_parent(output, expected_kind)
     if output.parent_goal_status is None:
         raise ValueError("parent result requires goal_status")
+
+
+__all__ = ["MotionServerNode", "run_dora_motion_server"]
