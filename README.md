@@ -2,6 +2,51 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+## Node interfaces and wiring
+
+The action policy accepts motion Tool calls. The motion server plans trajectories from joint state, sends them to a trajectory controller and reports execution progress to the policy.
+
+| Entry point | Inputs | Outputs | Typical upstream | Typical downstream |
+| --- | --- | --- | --- | --- |
+| `forge-motion-action-policy` | `tick`, `tool_in`, `<operation>_feedback`, `<operation>_result` | `tool_out`, `<operation>_goal`, `<operation>_cancel` | gateway / planner | gateway / planner |
+| `forge-motion-server` | `tick`, `joint_state`, `<operation>_goal`, `<operation>_cancel`, `trajectory_feedback`, `trajectory_result` | `trajectory_goal`, `trajectory_cancel`, `<operation>_feedback`, `<operation>_result` | policy / controller / robot | controller / policy |
+
+Declared commands · [pyproject.toml](packages/motion_server/pyproject.toml) (`forge-motion-server`, `forge-motion-action-policy`)
+
+Port definitions · [action_endpoint.py](packages/motion_server/src/forge_motion_server/action_endpoint.py) · [node.py](packages/motion_server/src/forge_motion_server/node.py) · [policy_main.py](packages/motion_server/src/forge_motion_server/policy_main.py) · [policy_nodes.py](packages/motion_server/src/forge_motion_server/policy_nodes.py)
+
+Example connections
+
+- [examples/piper_fake_plant/dataflow.smoke.yaml](examples/piper_fake_plant/dataflow.smoke.yaml) — `motion_action_client/move_joints_goal` → `motion_server/move_joints_goal` · `motion_server/trajectory_goal` → `joint_trajectory_controller/trajectory_goal`
+
+### Endpoints and Tool bindings
+
+The provider announces its descriptor over `tool_out` and receives Gateway messages on `tool_in`. Public Tool IDs come from `tools.specs` in the deployment profile.
+
+| Endpoint | Operation | Semantics | What it does |
+| --- | --- | --- | --- |
+| `motion.server` | `move_joints` | Action | Plan and execute a joint target. |
+| `motion.server` | `move_pose` | Action | Plan and execute an end-effector pose. |
+| `motion.server` | `move_cartesian_line` | Action | Move along a Cartesian line. |
+| `motion.server` | `move_cartesian_delta` | Action | Apply a relative Cartesian displacement. |
+
+Descriptor and registration · [action_endpoint.py](packages/motion_server/src/forge_motion_server/action_endpoint.py) · [endpoint_lease.py](packages/motion_server/src/forge_motion_server/endpoint_lease.py) · [policy_nodes.py](packages/motion_server/src/forge_motion_server/policy_nodes.py)
+
+| Tool ID in the example profile | Endpoint / operation | Binding source |
+| --- | --- | --- |
+| `motion.move_pose` | `motion.server / move_pose` | [adapter-franka-fr3 / gateway.yaml](https://github.com/PhyAgentOS/adapter-franka-fr3/blob/764d8c71a597da6b7a695d7ccce03359ebffc985/examples/03_workflows/paos_move_arm_by_ee/skill/profiles/franka_fake/gateway.yaml) |
+
+Request and result contracts · [TOOL_ENDPOINTS.md](packages/motion_server/TOOL_ENDPOINTS.md)
+
+### Version lines
+
+| Branch | Runtime family | Source for this line |
+| --- | --- | --- |
+| `master` | Forge 2.x | [pyproject.toml](packages/motion_server/pyproject.toml) · [interface](packages/motion_server/src/forge_motion_server/action_endpoint.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/operator-motion/blob/85f48e253af1f9fbcc0953f1291b548921154f22/packages/motion_server/pyproject.toml) · [interface](https://github.com/PhyAgentOS/operator-motion/blob/85f48e253af1f9fbcc0953f1291b548921154f22/packages/motion_server/src/forge_motion_server/action_endpoint.py) |
+
+On `stable/1.x`, `motion.server` exposes `move_joints` and `move_pose`. The two Cartesian operations and grouped trajectory ports apply to the default branch.
+
 ## BREAKING CHANGE: Forge 2.x / Dora 1.x migration
 
 This migration from Forge 1.x / Dora 0.4.x requires coordinated deployment. Align the Forge packages, Dora CLI/coordinator/daemon, this node and its peer nodes before connecting a dataflow; replacing only one node in a Forge 1.x deployment is unsupported. Rebuild and redeploy executable artifacts with the matching environment. Keep `stable/1.x` for deployments that still use the previous stack.
