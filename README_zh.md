@@ -2,6 +2,51 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+## 节点接口与接线
+
+动作策略接收运动 Tool 调用，运动服务器结合关节状态规划轨迹，下发到轨迹控制器，再把执行进度返回策略。
+
+| 运行入口 | 输入 | 输出 | 常见上游类型 | 常见下游类型 |
+| --- | --- | --- | --- | --- |
+| `forge-motion-action-policy` | `tick`, `tool_in`, `<operation>_feedback`, `<operation>_result` | `tool_out`, `<operation>_goal`, `<operation>_cancel` | Gateway / 规划器 | Gateway / 规划器 |
+| `forge-motion-server` | `tick`, `joint_state`, `<operation>_goal`, `<operation>_cancel`, `trajectory_feedback`, `trajectory_result` | `trajectory_goal`, `trajectory_cancel`, `<operation>_feedback`, `<operation>_result` | 策略 / 控制器 / 机器人 | 控制器 / 策略 |
+
+命令定义 · [pyproject.toml](packages/motion_server/pyproject.toml) (`forge-motion-server`, `forge-motion-action-policy`)
+
+端口定义 · [action_endpoint.py](packages/motion_server/src/forge_motion_server/action_endpoint.py) · [node.py](packages/motion_server/src/forge_motion_server/node.py) · [policy_main.py](packages/motion_server/src/forge_motion_server/policy_main.py) · [policy_nodes.py](packages/motion_server/src/forge_motion_server/policy_nodes.py)
+
+示例接线
+
+- [examples/piper_fake_plant/dataflow.smoke.yaml](examples/piper_fake_plant/dataflow.smoke.yaml) — `motion_action_client/move_joints_goal` → `motion_server/move_joints_goal` · `motion_server/trajectory_goal` → `joint_trajectory_controller/trajectory_goal`
+
+### Endpoint 注册与 Tool 映射
+
+提供节点通过 `tool_out` 通告描述符，从 `tool_in` 接收 Gateway 消息。对外 Tool ID 由部署 profile 的 `tools.specs` 配置。
+
+| Endpoint | Operation | 语义 | 功能 |
+| --- | --- | --- | --- |
+| `motion.server` | `move_joints` | Action | 规划并执行关节目标。 |
+| `motion.server` | `move_pose` | Action | 规划并执行末端位姿目标。 |
+| `motion.server` | `move_cartesian_line` | Action | 沿笛卡尔直线运动。 |
+| `motion.server` | `move_cartesian_delta` | Action | 执行相对笛卡尔位移。 |
+
+描述符与注册实现 · [action_endpoint.py](packages/motion_server/src/forge_motion_server/action_endpoint.py) · [endpoint_lease.py](packages/motion_server/src/forge_motion_server/endpoint_lease.py) · [policy_nodes.py](packages/motion_server/src/forge_motion_server/policy_nodes.py)
+
+| 示例 profile 中的 Tool ID | Endpoint / operation | 映射来源 |
+| --- | --- | --- |
+| `motion.move_pose` | `motion.server / move_pose` | [adapter-franka-fr3 / gateway.yaml](https://github.com/PhyAgentOS/adapter-franka-fr3/blob/764d8c71a597da6b7a695d7ccce03359ebffc985/examples/03_workflows/paos_move_arm_by_ee/skill/profiles/franka_fake/gateway.yaml) |
+
+请求与返回契约 · [TOOL_ENDPOINTS.md](packages/motion_server/TOOL_ENDPOINTS.md)
+
+### 版本适用范围
+
+| 分支 | 运行环境 | 对应版本源码 |
+| --- | --- | --- |
+| `master` | Forge 2.x | [pyproject.toml](packages/motion_server/pyproject.toml) · [接口实现](packages/motion_server/src/forge_motion_server/action_endpoint.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/operator-motion/blob/85f48e253af1f9fbcc0953f1291b548921154f22/packages/motion_server/pyproject.toml) · [接口实现](https://github.com/PhyAgentOS/operator-motion/blob/85f48e253af1f9fbcc0953f1291b548921154f22/packages/motion_server/src/forge_motion_server/action_endpoint.py) |
+
+`stable/1.x` 的 `motion.server` 仅提供 `move_joints` 和 `move_pose`。两个笛卡尔操作与分组轨迹端口适用于默认分支。
+
 ## BREAKING CHANGE：Forge 2.x / Dora 1.x 迁移
 
 本次从 Forge 1.x / Dora 0.4.x 升级需要协同部署。节点对接前必须对齐 Forge 包、Dora CLI/coordinator/daemon、本节点及上下游节点的版本；不支持在 Forge 1.x 部署中只替换单个节点。可执行产物也需要使用匹配环境重新构建和部署。仍使用旧技术栈的部署请保留在 `stable/1.x`。
